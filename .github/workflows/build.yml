@@ -153,12 +153,17 @@ jobs:
           package com.example.minilauncher
 
           import android.app.WallpaperManager
+          import android.appwidget.AppWidgetHost
+          import android.appwidget.AppWidgetManager
+          import android.appwidget.AppWidgetProviderInfo
           import android.content.Context
           import android.content.Intent
           import android.graphics.Bitmap
           import android.graphics.BitmapFactory
+          import android.graphics.drawable.Drawable
           import android.net.Uri
           import android.os.Bundle
+          import android.view.View
           import android.widget.Toast
           import androidx.activity.ComponentActivity
           import androidx.activity.compose.BackHandler
@@ -170,20 +175,27 @@ jobs:
           import androidx.compose.animation.core.animateFloatAsState
           import androidx.compose.foundation.Canvas
           import androidx.compose.foundation.ExperimentalFoundationApi
+          import androidx.compose.foundation.Image
           import androidx.compose.foundation.background
           import androidx.compose.foundation.clickable
           import androidx.compose.foundation.combinedClickable
           import androidx.compose.foundation.gestures.awaitEachGesture
           import androidx.compose.foundation.gestures.awaitFirstDown
           import androidx.compose.foundation.gestures.detectDragGestures
+          import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+          import androidx.compose.foundation.gestures.detectTapGestures
           import androidx.compose.foundation.horizontalScroll
           import androidx.compose.foundation.layout.Arrangement
           import androidx.compose.foundation.layout.Box
           import androidx.compose.foundation.layout.Column
           import androidx.compose.foundation.layout.Row
+          import androidx.compose.foundation.layout.Spacer
           import androidx.compose.foundation.layout.fillMaxHeight
           import androidx.compose.foundation.layout.fillMaxSize
           import androidx.compose.foundation.layout.fillMaxWidth
+          import androidx.compose.foundation.layout.height
+          import androidx.compose.foundation.layout.imePadding
+          import androidx.compose.foundation.layout.offset
           import androidx.compose.foundation.layout.padding
           import androidx.compose.foundation.layout.size
           import androidx.compose.foundation.layout.systemBarsPadding
@@ -191,6 +203,7 @@ jobs:
           import androidx.compose.foundation.rememberScrollState
           import androidx.compose.foundation.shape.CircleShape
           import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.foundation.text.KeyboardActions
           import androidx.compose.foundation.text.KeyboardOptions
           import androidx.compose.foundation.verticalScroll
           import androidx.compose.material3.AlertDialog
@@ -205,20 +218,28 @@ jobs:
           import androidx.compose.runtime.LaunchedEffect
           import androidx.compose.runtime.State
           import androidx.compose.runtime.getValue
+          import androidx.compose.runtime.mutableFloatStateOf
           import androidx.compose.runtime.mutableIntStateOf
           import androidx.compose.runtime.mutableStateListOf
           import androidx.compose.runtime.mutableStateMapOf
           import androidx.compose.runtime.mutableStateOf
           import androidx.compose.runtime.remember
           import androidx.compose.runtime.setValue
+          import androidx.compose.runtime.withFrameNanos
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
           import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.focus.FocusRequester
+          import androidx.compose.ui.focus.focusRequester
           import androidx.compose.ui.geometry.Offset
+          import androidx.compose.ui.geometry.Size
           import androidx.compose.ui.graphics.Color
           import androidx.compose.ui.graphics.Path
+          import androidx.compose.ui.graphics.Shadow
           import androidx.compose.ui.graphics.StrokeCap
           import androidx.compose.ui.graphics.StrokeJoin
+          import androidx.compose.ui.graphics.asImageBitmap
+          import androidx.compose.ui.graphics.ImageBitmap
           import androidx.compose.ui.graphics.drawscope.DrawScope
           import androidx.compose.ui.graphics.drawscope.Stroke
           import androidx.compose.ui.graphics.graphicsLayer
@@ -226,15 +247,23 @@ jobs:
           import androidx.compose.ui.graphics.toArgb
           import androidx.compose.ui.hapticfeedback.HapticFeedbackType
           import androidx.compose.ui.input.pointer.pointerInput
+          import androidx.compose.ui.input.pointer.util.VelocityTracker
           import androidx.compose.ui.layout.onSizeChanged
           import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.platform.LocalDensity
           import androidx.compose.ui.platform.LocalHapticFeedback
+          import androidx.compose.ui.text.TextStyle
           import androidx.compose.ui.text.font.FontFamily
           import androidx.compose.ui.text.font.FontStyle
           import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.input.ImeAction
           import androidx.compose.ui.text.input.KeyboardType
+          import androidx.compose.ui.unit.Dp
+          import androidx.compose.ui.unit.IntOffset
+          import androidx.compose.ui.unit.IntSize
           import androidx.compose.ui.unit.dp
           import androidx.compose.ui.unit.sp
+          import androidx.compose.ui.viewinterop.AndroidView
           import androidx.core.content.FileProvider
           import com.google.mlkit.vision.common.InputImage
           import com.google.mlkit.vision.text.TextRecognition
@@ -244,9 +273,12 @@ jobs:
           import java.time.LocalDate
           import java.time.LocalTime
           import java.time.format.DateTimeFormatter
+          import kotlin.math.abs
           import kotlin.math.exp
+          import kotlin.math.roundToInt
+          import kotlin.random.Random
 
-          data class AppEntry(val label: String, val pkg: String)
+          data class AppEntry(val label: String, val pkg: String, val icon: ImageBitmap? = null)
 
           data class Line(val color: Int, val pts: List<Offset>)
 
@@ -257,15 +289,56 @@ jobs:
               val size: Int,
               val color: Color,
               val italic: Boolean = false,
+              val glow: Color? = null,
+              val spacing: Float = 0f,
+              val left: String = "",
+              val right: String = "",
+              val pixel: Boolean = false,
+              val h12: Boolean = false,
           )
 
           val clockThemes = listOf(
               ClockTheme("Classic", FontFamily.SansSerif, FontWeight.Light, 56, Color.White),
               ClockTheme("Bold", FontFamily.SansSerif, FontWeight.Bold, 60, Color.White),
-              ClockTheme("Mono", FontFamily.Monospace, FontWeight.Normal, 48, Color(0xFF7CFFB2)),
+              ClockTheme("Pixel", FontFamily.Monospace, FontWeight.Normal, 48, Color(0xFF7CFFB2), pixel = true),
+              ClockTheme("Pixel Amber", FontFamily.Monospace, FontWeight.Normal, 48, Color(0xFFFFB000), pixel = true),
+              ClockTheme("Pixel Pink", FontFamily.Monospace, FontWeight.Normal, 48, Color(0xFFFF77C8), pixel = true),
+              ClockTheme("Cowboy", FontFamily.Serif, FontWeight.Black, 50, Color(0xFFD9A066), glow = Color(0xFF5D3A1A), left = "\uD83E\uDD20 ", right = " \u2605"),
+              ClockTheme("Skull", FontFamily.Monospace, FontWeight.Bold, 48, Color(0xFFEDEDED), glow = Color(0xFFFF2D2D), left = "\uD83D\uDC80 ", right = " \uD83D\uDC80"),
+              ClockTheme("Neon", FontFamily.SansSerif, FontWeight.Medium, 56, Color(0xFF40E0FF), glow = Color(0xFF40E0FF)),
+              ClockTheme("Terminal", FontFamily.Monospace, FontWeight.Normal, 50, Color(0xFF33FF66), glow = Color(0xFF33FF66), spacing = 2f, left = "> "),
               ClockTheme("Serif", FontFamily.Serif, FontWeight.Normal, 56, Color(0xFFFFE9C7), italic = true),
-              ClockTheme("Neon", FontFamily.SansSerif, FontWeight.Medium, 56, Color(0xFF40E0FF)),
               ClockTheme("Sunset", FontFamily.Cursive, FontWeight.Normal, 60, Color(0xFFFFA45C)),
+              ClockTheme("Typewriter", FontFamily.Monospace, FontWeight.Light, 46, Color(0xFFDDD6C1)),
+              ClockTheme("Vaporwave", FontFamily.SansSerif, FontWeight.Bold, 56, Color(0xFFFF71CE), italic = true, glow = Color(0xFF01CDFE)),
+              ClockTheme("Gold", FontFamily.Serif, FontWeight.Bold, 56, Color(0xFFFFD700), glow = Color(0xFFB8860B)),
+              ClockTheme("Ice", FontFamily.SansSerif, FontWeight.Thin, 60, Color(0xFFB8F1FF), glow = Color(0xFF4FC3F7)),
+              ClockTheme("Lava", FontFamily.SansSerif, FontWeight.Black, 58, Color(0xFFFF5A1F), glow = Color(0xFFFF0000), right = " \uD83D\uDD25"),
+              ClockTheme("Candy", FontFamily.Cursive, FontWeight.Normal, 60, Color(0xFFFF9EDB), left = "\uD83C\uDF6C "),
+              ClockTheme("Ocean", FontFamily.SansSerif, FontWeight.Light, 56, Color(0xFF4DD0E1), left = "\uD83C\uDF0A "),
+              ClockTheme("Ghost", FontFamily.Serif, FontWeight.Normal, 54, Color(0xFFF2F2FF), glow = Color(0xFFFFFFFF), left = "\uD83D\uDC7B "),
+              ClockTheme("Robot", FontFamily.Monospace, FontWeight.Bold, 48, Color(0xFFB0BEC5), glow = Color(0xFF00E5FF), left = "\uD83E\uDD16 "),
+              ClockTheme("Pirate", FontFamily.Serif, FontWeight.Black, 50, Color(0xFFE6C27A), italic = true, left = "\u2620\uFE0F "),
+              ClockTheme("Wizard", FontFamily.Cursive, FontWeight.Normal, 60, Color(0xFFC792EA), glow = Color(0xFF7C4DFF), left = "\uD83E\uDDD9 "),
+              ClockTheme("Space", FontFamily.SansSerif, FontWeight.Light, 56, Color(0xFFE0E7FF), glow = Color(0xFF7C4DFF), right = " \uD83D\uDE80"),
+              ClockTheme("Flower", FontFamily.Cursive, FontWeight.Normal, 60, Color(0xFFFF8FB1), left = "\uD83C\uDF38 "),
+              ClockTheme("Heart", FontFamily.SansSerif, FontWeight.Bold, 56, Color(0xFFFF4D6D), right = " \uD83D\uDC96"),
+              ClockTheme("Retro 12h", FontFamily.Monospace, FontWeight.Bold, 44, Color(0xFFFF9F1C), glow = Color(0xFFFF6D00), h12 = true),
+              ClockTheme("Tiny Mono", FontFamily.Monospace, FontWeight.Light, 40, Color.White, spacing = 4f),
+          )
+
+          val pixelGlyphs: Map<Char, List<String>> = mapOf(
+              '0' to listOf("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
+              '1' to listOf("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
+              '2' to listOf("01110", "10001", "00001", "00010", "00100", "01000", "11111"),
+              '3' to listOf("11110", "00001", "00001", "01110", "00001", "00001", "11110"),
+              '4' to listOf("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
+              '5' to listOf("11111", "10000", "11110", "00001", "00001", "10001", "01110"),
+              '6' to listOf("00110", "01000", "10000", "11110", "10001", "10001", "01110"),
+              '7' to listOf("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
+              '8' to listOf("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
+              '9' to listOf("01110", "10001", "10001", "01111", "00001", "00010", "01100"),
+              ':' to listOf("0", "0", "1", "0", "1", "0", "0"),
           )
 
           val currencyHints: List<Pair<Regex, String>> = listOf(
@@ -298,9 +371,9 @@ jobs:
               var code = currencyHints.firstOrNull { it.first.containsMatchIn(upper) }?.second ?: ""
               if (code.isEmpty()) {
                   code = when {
-                      text.contains('€') -> "EUR"
-                      text.contains('£') -> "GBP"
-                      text.contains('₹') -> "INR"
+                      text.contains('\u20AC') -> "EUR"
+                      text.contains('\u00A3') -> "GBP"
+                      text.contains('\u20B9') -> "INR"
                       text.contains('$') -> "USD"
                       else -> ""
                   }
@@ -348,13 +421,28 @@ jobs:
                   Line(color, pts)
               }
 
+          fun Drawable.toBitmapSafe(px: Int): Bitmap {
+              val bmp = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+              val c = android.graphics.Canvas(bmp)
+              setBounds(0, 0, px, px)
+              draw(c)
+              return bmp
+          }
+
           fun loadApps(ctx: Context): List<AppEntry> {
               val pm = ctx.packageManager
               val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
               return pm.queryIntentActivities(main, 0)
-                  .map { AppEntry(it.loadLabel(pm).toString(), it.activityInfo.packageName) }
-                  .filter { it.pkg != ctx.packageName }
-                  .distinctBy { it.pkg }
+                  .filter { it.activityInfo.packageName != ctx.packageName }
+                  .distinctBy { it.activityInfo.packageName }
+                  .map {
+                      val icon = try {
+                          it.loadIcon(pm).toBitmapSafe(128).asImageBitmap()
+                      } catch (e: Exception) {
+                          null
+                      }
+                      AppEntry(it.loadLabel(pm).toString(), it.activityInfo.packageName, icon)
+                  }
                   .sortedBy { it.label.lowercase() }
           }
 
@@ -363,12 +451,19 @@ jobs:
               val favs = mutableStateListOf<String>()
               val doodle = mutableStateListOf<Line>()
               val balances = mutableStateMapOf<String, Double>()
+              val widgetIds = mutableStateListOf<Int>()
               var themeIndex by mutableIntStateOf(p.getInt("theme", 0))
               var homeCurrency by mutableStateOf(p.getString("home", "USD") ?: "USD")
+              var showIcons by mutableStateOf(p.getBoolean("icons", true))
+              var buddy by mutableStateOf(p.getString("buddy", "blob") ?: "blob")
+
+              val theme: ClockTheme
+                  get() = clockThemes.getOrElse(themeIndex) { clockThemes[0] }
 
               init {
                   favs.addAll(p.getString("favs", "").orEmpty().split(",").filter { it.isNotBlank() })
                   doodle.addAll(decodeDoodle(p.getString("doodle", "").orEmpty()))
+                  widgetIds.addAll(p.getString("widgets", "").orEmpty().split(",").mapNotNull { it.toIntOrNull() })
                   p.getString("balances", "").orEmpty().split(";").forEach { entry ->
                       val kv = entry.split(":")
                       val amount = kv.getOrNull(1)?.toDoubleOrNull()
@@ -386,6 +481,16 @@ jobs:
                   p.edit().putInt("theme", i).apply()
               }
 
+              fun setIcons(on: Boolean) {
+                  showIcons = on
+                  p.edit().putBoolean("icons", on).apply()
+              }
+
+              fun setBuddy(kind: String) {
+                  buddy = kind
+                  p.edit().putString("buddy", kind).apply()
+              }
+
               fun setHome(code: String) {
                   homeCurrency = code
                   p.edit().putString("home", code).apply()
@@ -397,6 +502,16 @@ jobs:
                   p.edit().putString("doodle", encodeDoodle(lines)).apply()
               }
 
+              fun addWidget(id: Int) {
+                  if (!widgetIds.contains(id)) widgetIds.add(id)
+                  p.edit().putString("widgets", widgetIds.joinToString(",")).apply()
+              }
+
+              fun removeWidget(id: Int) {
+                  widgetIds.remove(id)
+                  p.edit().putString("widgets", widgetIds.joinToString(",")).apply()
+              }
+
               fun change(code: String, delta: Double) {
                   val next = ((balances[code] ?: 0.0) + delta).coerceAtLeast(0.0)
                   balances[code] = Math.round(next * 100) / 100.0
@@ -404,28 +519,73 @@ jobs:
                   p.edit().putString("balances", balances.entries.joinToString(";") { it.key + ":" + it.value }).apply()
               }
           }
+          class WidgetApi(
+              val providers: () -> List<AppWidgetProviderInfo>,
+              val add: (AppWidgetProviderInfo) -> Unit,
+              val remove: (Int) -> Unit,
+              val createView: (Int) -> View?,
+              val heightPx: (Int) -> Int,
+          )
 
-          enum class Screen { HOME, CUSTOMIZE, DRAW, MONEY }
+          enum class Screen { HOME, CUSTOMIZE, DRAW, MONEY, SEARCH, WIDGETS }
 
           class LauncherActivity : ComponentActivity() {
 
               private lateinit var store: Store
+              private lateinit var widgetHost: AppWidgetHost
+              private lateinit var widgetMgr: AppWidgetManager
+              private var pendingWidget = -1
               private var apps by mutableStateOf(emptyList<AppEntry>())
+
+              private companion object {
+                  const val REQ_BIND = 41
+                  const val REQ_CONFIGURE = 42
+              }
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   enableEdgeToEdge()
                   store = Store(this)
+                  widgetMgr = AppWidgetManager.getInstance(this)
+                  widgetHost = AppWidgetHost(this, 1024)
+                  val api = WidgetApi(
+                      providers = { widgetMgr.installedProviders.sortedBy { it.loadLabel(packageManager).orEmpty().lowercase() } },
+                      add = ::startAddWidget,
+                      remove = ::removeWidget,
+                      createView = ::createWidgetView,
+                      heightPx = { id -> widgetMgr.getAppWidgetInfo(id)?.minHeight ?: 0 },
+                  )
                   setContent {
                       MaterialTheme(colorScheme = darkColorScheme()) {
-                          LauncherRoot(store, apps, ::launch, ::setWallpaper)
+                          LauncherRoot(store, apps, api, ::launch, ::setWallpaper)
                       }
+                  }
+              }
+
+              override fun onStart() {
+                  super.onStart()
+                  try {
+                      widgetHost.startListening()
+                  } catch (e: Exception) {
+                      // some devices refuse; widgets just won't live-update
+                  }
+              }
+
+              override fun onStop() {
+                  super.onStop()
+                  try {
+                      widgetHost.stopListening()
+                  } catch (e: Exception) {
+                      // ignore
                   }
               }
 
               override fun onResume() {
                   super.onResume()
-                  apps = loadApps(this)
+                  Thread {
+                      val list = loadApps(this)
+                      runOnUiThread { apps = list }
+                  }.start()
               }
 
               private fun launch(app: AppEntry) {
@@ -453,20 +613,86 @@ jobs:
                       runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
                   }.start()
               }
+
+              private fun startAddWidget(info: AppWidgetProviderInfo) {
+                  val id = widgetHost.allocateAppWidgetId()
+                  pendingWidget = id
+                  if (widgetMgr.bindAppWidgetIdIfAllowed(id, info.provider)) {
+                      finishAddWidget(id)
+                  } else {
+                      val intent = Intent(AppWidgetManager.ACTION_APPWIDGET_BIND)
+                          .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id)
+                          .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider)
+                      startActivityForResult(intent, REQ_BIND)
+                  }
+              }
+
+              private fun finishAddWidget(id: Int) {
+                  val info = widgetMgr.getAppWidgetInfo(id)
+                  if (info?.configure != null) {
+                      try {
+                          widgetHost.startAppWidgetConfigureActivityForResult(this, id, 0, REQ_CONFIGURE, null)
+                      } catch (e: Exception) {
+                          cancelPendingWidget()
+                          Toast.makeText(this, "That widget needs setup I can't open", Toast.LENGTH_SHORT).show()
+                      }
+                  } else {
+                      store.addWidget(id)
+                      pendingWidget = -1
+                  }
+              }
+
+              private fun cancelPendingWidget() {
+                  if (pendingWidget != -1) widgetHost.deleteAppWidgetId(pendingWidget)
+                  pendingWidget = -1
+              }
+
+              private fun removeWidget(id: Int) {
+                  widgetHost.deleteAppWidgetId(id)
+                  store.removeWidget(id)
+              }
+
+              private fun createWidgetView(id: Int): View? {
+                  val info = widgetMgr.getAppWidgetInfo(id) ?: return null
+                  return widgetHost.createView(this, id, info)
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  val id = pendingWidget
+                  if (id == -1) return
+                  when (requestCode) {
+                      REQ_BIND -> if (resultCode == RESULT_OK) finishAddWidget(id) else cancelPendingWidget()
+                      REQ_CONFIGURE -> if (resultCode == RESULT_OK) {
+                          store.addWidget(id)
+                          pendingWidget = -1
+                      } else {
+                          cancelPendingWidget()
+                      }
+                  }
+              }
           }
 
           @Composable
           fun LauncherRoot(
               store: Store,
               apps: List<AppEntry>,
+              widgets: WidgetApi,
               onLaunch: (AppEntry) -> Unit,
               onWallpaper: (Uri, Int) -> Unit,
           ) {
               var screen by remember { mutableStateOf(Screen.HOME) }
+              var box by remember { mutableStateOf(IntSize.Zero) }
               BackHandler(enabled = screen != Screen.HOME) {
                   screen = if (screen == Screen.DRAW) Screen.CUSTOMIZE else Screen.HOME
               }
-              Box(Modifier.fillMaxSize().background(Color(0x66000000))) {
+              Box(
+                  Modifier
+                      .fillMaxSize()
+                      .onSizeChanged { box = it }
+                      .background(Color(0x66000000))
+              ) {
                   when (screen) {
                       Screen.HOME -> HomeScreen(
                           store = store,
@@ -474,16 +700,22 @@ jobs:
                           onLaunch = onLaunch,
                           openCustomize = { screen = Screen.CUSTOMIZE },
                           openMoney = { screen = Screen.MONEY },
+                          openSearch = { screen = Screen.SEARCH },
+                          openWidgets = { screen = Screen.WIDGETS },
                       )
                       Screen.CUSTOMIZE -> CustomizeScreen(
                           store = store,
                           onDraw = { screen = Screen.DRAW },
+                          onWidgets = { screen = Screen.WIDGETS },
                           onWallpaper = onWallpaper,
                           onClose = { screen = Screen.HOME },
                       )
                       Screen.DRAW -> DrawScreen(store) { screen = Screen.CUSTOMIZE }
                       Screen.MONEY -> MoneyScreen(store) { screen = Screen.HOME }
+                      Screen.SEARCH -> SearchScreen(apps, store.showIcons, onLaunch) { screen = Screen.HOME }
+                      Screen.WIDGETS -> WidgetsScreen(store, widgets) { screen = Screen.HOME }
                   }
+                  if (store.buddy != "off") Buddy(store.buddy, box)
               }
           }
 
@@ -524,25 +756,84 @@ jobs:
           }
 
           @Composable
+          fun PixelTime(text: String, color: Color, cell: Dp = 7.dp) {
+              val glyphs = text.mapNotNull { pixelGlyphs[it] }
+              val cols = glyphs.sumOf { it[0].length } + (glyphs.size - 1).coerceAtLeast(0)
+              Canvas(Modifier.size(cell * cols, cell * 7)) {
+                  val c = cell.toPx()
+                  var xOff = 0
+                  glyphs.forEach { g ->
+                      g.forEachIndexed { row, bits ->
+                          bits.forEachIndexed { col, b ->
+                              if (b == '1') {
+                                  drawRect(color, Offset((xOff + col) * c, row * c), Size(c * 0.9f, c * 0.9f))
+                              }
+                          }
+                      }
+                      xOff += g[0].length + 1
+                  }
+              }
+          }
+
+          @Composable
           fun ClockFace(theme: ClockTheme, lines: List<Line>, modifier: Modifier = Modifier) {
               val now by rememberNow()
               Box(modifier) {
                   Canvas(Modifier.fillMaxSize()) { drawDoodle(lines) }
                   Column(Modifier.padding(start = 4.dp, top = 8.dp)) {
-                      Text(
-                          now.format(DateTimeFormatter.ofPattern("H:mm")),
-                          color = theme.color,
-                          fontFamily = theme.family,
-                          fontWeight = theme.weight,
-                          fontStyle = if (theme.italic) FontStyle.Italic else FontStyle.Normal,
-                          fontSize = theme.size.sp,
-                      )
+                      if (theme.pixel) {
+                          PixelTime(now.format(DateTimeFormatter.ofPattern("H:mm")), theme.color)
+                      } else {
+                          val time = now.format(DateTimeFormatter.ofPattern(if (theme.h12) "h:mm a" else "H:mm"))
+                          Text(
+                              theme.left + time + theme.right,
+                              style = TextStyle(
+                                  color = theme.color,
+                                  fontSize = theme.size.sp,
+                                  fontFamily = theme.family,
+                                  fontWeight = theme.weight,
+                                  fontStyle = if (theme.italic) FontStyle.Italic else FontStyle.Normal,
+                                  letterSpacing = theme.spacing.sp,
+                                  shadow = theme.glow?.let { Shadow(it, Offset.Zero, 28f) },
+                              ),
+                          )
+                      }
                       Text(
                           LocalDate.now().format(DateTimeFormatter.ofPattern("EEEE, MMMM d")),
                           color = Color(0xFFB0B0B0),
                           fontSize = 14.sp,
+                          modifier = Modifier.padding(top = 4.dp),
                       )
                   }
+              }
+          }
+
+          @Composable
+          fun Chip(text: String, onClick: () -> Unit) {
+              Box(
+                  Modifier
+                      .clip(RoundedCornerShape(50))
+                      .background(Color(0x33FFFFFF))
+                      .clickable { onClick() }
+                      .padding(horizontal = 12.dp, vertical = 6.dp)
+              ) {
+                  Text(text, color = Color.White, fontSize = 14.sp)
+              }
+          }
+
+          @OptIn(ExperimentalFoundationApi::class)
+          @Composable
+          fun AppRow(app: AppEntry, showIcon: Boolean, onClick: () -> Unit, onLongClick: (() -> Unit)? = null) {
+              Row(
+                  Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(12.dp),
+              ) {
+                  val icon = app.icon
+                  if (showIcon && icon != null) {
+                      Image(bitmap = icon, contentDescription = null, modifier = Modifier.size(34.dp))
+                  }
+                  Text(app.label, color = Color.White, fontSize = 28.sp, maxLines = 1)
               }
           }
 
@@ -554,6 +845,8 @@ jobs:
               onLaunch: (AppEntry) -> Unit,
               openCustomize: () -> Unit,
               openMoney: () -> Unit,
+              openSearch: () -> Unit,
+              openWidgets: () -> Unit,
           ) {
               val letters = ('A'..'Z').toList()
               var active by remember { mutableStateOf<Char?>(null) }
@@ -581,30 +874,36 @@ jobs:
               Box(
                   Modifier
                       .fillMaxSize()
+                      .pointerInput(Unit) {
+                          var total = 0f
+                          detectHorizontalDragGestures(
+                              onDragStart = { total = 0f },
+                              onDragEnd = { if (total > 160f) openWidgets() },
+                              onHorizontalDrag = { _, dx -> total += dx },
+                          )
+                      }
                       .systemBarsPadding()
                       .padding(horizontal = 24.dp, vertical = 16.dp)
               ) {
-                  ClockFace(
-                      clockThemes[store.themeIndex],
-                      store.doodle,
-                      Modifier
-                          .size(300.dp, 160.dp)
-                          .combinedClickable(onClick = { active = null }, onLongClick = openCustomize),
-                  )
-
-                  Row(
-                      Modifier
-                          .align(Alignment.TopEnd)
-                          .clip(RoundedCornerShape(50))
-                          .background(Color(0x33FFFFFF))
-                          .clickable { openMoney() }
-                          .padding(horizontal = 12.dp, vertical = 6.dp),
-                      verticalAlignment = Alignment.CenterVertically,
-                  ) {
-                      Text(
-                          if (saved == null) "\uD83D\uDC37 Savings" else "\uD83D\uDC37 " + "%,.2f %s".format(saved, currency),
-                          color = Color.White,
-                          fontSize = 14.sp,
+                  Column(Modifier.align(Alignment.TopStart)) {
+                      Row(
+                          Modifier.fillMaxWidth(),
+                          horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                      ) {
+                          Chip("\uD83D\uDD0D Search", openSearch)
+                          Chip(
+                              if (saved == null) "\uD83D\uDC37 Savings"
+                              else "\uD83D\uDC37 " + "%,.2f %s".format(saved, currency),
+                              openMoney,
+                          )
+                      }
+                      ClockFace(
+                          store.theme,
+                          store.doodle,
+                          Modifier
+                              .padding(top = 8.dp)
+                              .size(300.dp, 160.dp)
+                              .combinedClickable(onClick = { active = null }, onLongClick = openCustomize),
                       )
                   }
 
@@ -612,7 +911,7 @@ jobs:
                       Modifier
                           .align(Alignment.BottomStart)
                           .padding(end = 64.dp),
-                      verticalArrangement = Arrangement.spacedBy(4.dp),
+                      verticalArrangement = Arrangement.spacedBy(6.dp),
                   ) {
                       active?.let {
                           Text(it.toString(), color = Color(0xFF999999), fontSize = 56.sp)
@@ -625,15 +924,11 @@ jobs:
                           )
                       }
                       shown.take(7).forEach { app ->
-                          Text(
-                              app.label,
-                              color = Color.White,
-                              fontSize = 28.sp,
-                              maxLines = 1,
-                              modifier = Modifier.combinedClickable(
-                                  onClick = { onLaunch(app); active = null },
-                                  onLongClick = { store.toggleFav(app.pkg) },
-                              ),
+                          AppRow(
+                              app,
+                              store.showIcons,
+                              onClick = { onLaunch(app); active = null },
+                              onLongClick = { store.toggleFav(app.pkg) },
                           )
                       }
                   }
@@ -688,6 +983,305 @@ jobs:
           }
 
           @Composable
+          fun Buddy(kind: String, box: IntSize) {
+              val density = LocalDensity.current
+              val sizePx = with(density) { 72.dp.toPx() }
+              var x by remember { mutableFloatStateOf(-1f) }
+              var y by remember { mutableFloatStateOf(0f) }
+              var vx by remember { mutableFloatStateOf(0f) }
+              var vy by remember { mutableFloatStateOf(0f) }
+              var dragging by remember { mutableStateOf(false) }
+              var moving by remember { mutableStateOf(false) }
+              var blink by remember { mutableStateOf(false) }
+              val tracker = remember { VelocityTracker() }
+
+              LaunchedEffect(box) {
+                  if (box.width > 0 && x < 0f) {
+                      x = box.width - sizePx - 16f
+                      y = box.height * 0.55f
+                  }
+              }
+              LaunchedEffect(Unit) {
+                  while (true) {
+                      delay(Random.nextLong(2500, 5000))
+                      blink = true
+                      delay(160)
+                      blink = false
+                  }
+              }
+              LaunchedEffect(box) {
+                  var last = 0L
+                  while (true) {
+                      if (!moving || dragging || x < 0f) {
+                          last = 0L
+                          delay(80)
+                      } else {
+                          withFrameNanos { now ->
+                              if (last != 0L) {
+                                  val dt = ((now - last) / 1_000_000_000f).coerceAtMost(0.05f)
+                                  x += vx * dt
+                                  y += vy * dt
+                                  val maxX = box.width - sizePx
+                                  val maxY = box.height - sizePx
+                                  if (x < 0f) {
+                                      x = 0f
+                                      vx = abs(vx) * 0.8f
+                                  } else if (x > maxX) {
+                                      x = maxX
+                                      vx = -abs(vx) * 0.8f
+                                  }
+                                  if (y < 0f) {
+                                      y = 0f
+                                      vy = abs(vy) * 0.8f
+                                  } else if (y > maxY) {
+                                      y = maxY
+                                      vy = -abs(vy) * 0.8f
+                                  }
+                                  val k = exp(-0.8f * dt)
+                                  vx *= k
+                                  vy *= k
+                                  if (abs(vx) + abs(vy) < 8f) {
+                                      vx = 0f
+                                      vy = 0f
+                                      moving = false
+                                  }
+                              }
+                              last = now
+                          }
+                      }
+                  }
+              }
+
+              Box(
+                  Modifier
+                      .offset { IntOffset(x.roundToInt(), y.roundToInt()) }
+                      .size(72.dp)
+                      .graphicsLayer {
+                          alpha = if (x < 0f) 0f else 1f
+                          rotationZ = (vx / 60f).coerceIn(-25f, 25f)
+                      }
+                      .pointerInput(Unit) {
+                          detectTapGestures(onTap = {
+                              vy = -1100f
+                              moving = true
+                          })
+                      }
+                      .pointerInput(box) {
+                          detectDragGestures(
+                              onDragStart = {
+                                  dragging = true
+                                  vx = 0f
+                                  vy = 0f
+                                  tracker.resetTracking()
+                              },
+                              onDrag = { change, amount ->
+                                  change.consume()
+                                  x = (x + amount.x).coerceIn(0f, (box.width - sizePx).coerceAtLeast(0f))
+                                  y = (y + amount.y).coerceIn(0f, (box.height - sizePx).coerceAtLeast(0f))
+                                  tracker.addPosition(change.uptimeMillis, Offset(x, y))
+                              },
+                              onDragEnd = {
+                                  val v = tracker.calculateVelocity()
+                                  vx = v.x
+                                  vy = v.y
+                                  dragging = false
+                                  moving = true
+                              },
+                              onDragCancel = { dragging = false },
+                          )
+                      },
+                  contentAlignment = Alignment.Center,
+              ) {
+                  if (kind == "blob") {
+                      Canvas(Modifier.fillMaxSize()) {
+                          val w = size.width
+                          val h = size.height
+                          drawCircle(Color(0xFF2E7D32), w * 0.11f, Offset(w * 0.35f, h * 0.92f))
+                          drawCircle(Color(0xFF2E7D32), w * 0.11f, Offset(w * 0.65f, h * 0.92f))
+                          drawCircle(Color(0xFF66BB6A), w * 0.42f, Offset(w * 0.5f, h * 0.52f))
+                          drawCircle(Color(0xFFA5D6A7), w * 0.24f, Offset(w * 0.5f, h * 0.66f))
+                          val lookX = (vx / 2000f).coerceIn(-1f, 1f) * w * 0.035f
+                          val lookY = (vy / 2000f).coerceIn(-1f, 1f) * w * 0.035f
+                          listOf(0.36f, 0.64f).forEach { ex ->
+                              drawCircle(Color.White, w * 0.11f, Offset(w * ex, h * 0.42f))
+                              if (!blink) {
+                                  drawCircle(Color.Black, w * 0.05f, Offset(w * ex + lookX, h * 0.42f + lookY))
+                              } else {
+                                  drawLine(
+                                      Color.Black,
+                                      Offset(w * ex - w * 0.08f, h * 0.42f),
+                                      Offset(w * ex + w * 0.08f, h * 0.42f),
+                                      strokeWidth = 3.dp.toPx(),
+                                  )
+                              }
+                          }
+                          drawArc(
+                              Color.Black,
+                              20f,
+                              140f,
+                              false,
+                              Offset(w * 0.4f, h * 0.5f),
+                              Size(w * 0.2f, h * 0.12f),
+                              style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round),
+                          )
+                      }
+                  } else {
+                      Text(kind, fontSize = 48.sp)
+                  }
+              }
+          }
+
+          @Composable
+          fun SearchScreen(
+              apps: List<AppEntry>,
+              showIcons: Boolean,
+              onLaunch: (AppEntry) -> Unit,
+              onClose: () -> Unit,
+          ) {
+              val ctx = LocalContext.current
+              var query by remember { mutableStateOf("") }
+              val focus = remember { FocusRequester() }
+              val q = query.trim()
+              val results = if (q.isEmpty()) {
+                  emptyList()
+              } else {
+                  apps.filter { it.label.contains(q, ignoreCase = true) }
+                      .sortedBy { !it.label.startsWith(q, ignoreCase = true) }
+              }
+              LaunchedEffect(Unit) { focus.requestFocus() }
+
+              Column(
+                  Modifier
+                      .fillMaxSize()
+                      .background(Color(0xFF101010))
+                      .systemBarsPadding()
+                      .imePadding()
+                      .padding(20.dp),
+                  verticalArrangement = Arrangement.spacedBy(16.dp),
+              ) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      OutlinedTextField(
+                          value = query,
+                          onValueChange = { query = it },
+                          placeholder = { Text("Search apps") },
+                          singleLine = true,
+                          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                          keyboardActions = KeyboardActions(onSearch = {
+                              results.firstOrNull()?.let { onLaunch(it); onClose() }
+                          }),
+                          modifier = Modifier
+                              .weight(1f)
+                              .focusRequester(focus),
+                      )
+                      TextButton(onClick = onClose) { Text("Cancel") }
+                  }
+                  Column(
+                      Modifier
+                          .weight(1f)
+                          .verticalScroll(rememberScrollState()),
+                      verticalArrangement = Arrangement.spacedBy(14.dp),
+                  ) {
+                      results.take(30).forEach { app ->
+                          AppRow(app, showIcons, onClick = { onLaunch(app); onClose() })
+                      }
+                      if (q.isNotEmpty() && results.isEmpty()) {
+                          Text("No apps match", color = Color(0xFF9A9A9A))
+                      }
+                      if (q.isNotEmpty()) {
+                          Text(
+                              "\uD83C\uDF10 Search the web for \"$q\"",
+                              color = Color(0xFF9AC8FF),
+                              fontSize = 18.sp,
+                              modifier = Modifier.clickable {
+                                  val url = "https://www.google.com/search?q=" + Uri.encode(q)
+                                  ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                  onClose()
+                              },
+                          )
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun WidgetsScreen(store: Store, api: WidgetApi, onClose: () -> Unit) {
+              val ctx = LocalContext.current
+              val density = LocalDensity.current
+              var choosing by remember { mutableStateOf(false) }
+
+              Column(
+                  Modifier
+                      .fillMaxSize()
+                      .background(Color(0xFF101010))
+                      .systemBarsPadding()
+                      .padding(20.dp),
+                  verticalArrangement = Arrangement.spacedBy(16.dp),
+              ) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text(
+                          if (choosing) "Pick a widget" else "Widgets",
+                          fontSize = 24.sp,
+                          color = Color.White,
+                          modifier = Modifier.weight(1f),
+                      )
+                      TextButton(onClick = { if (choosing) choosing = false else onClose() }) {
+                          Text(if (choosing) "Back" else "Done")
+                      }
+                  }
+
+                  if (choosing) {
+                      val list = remember { api.providers() }
+                      Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                          list.forEach { info ->
+                              Text(
+                                  info.loadLabel(ctx.packageManager).orEmpty(),
+                                  color = Color.White,
+                                  fontSize = 18.sp,
+                                  modifier = Modifier
+                                      .fillMaxWidth()
+                                      .clickable {
+                                          api.add(info)
+                                          choosing = false
+                                      }
+                                      .padding(vertical = 12.dp),
+                              )
+                          }
+                      }
+                  } else {
+                      Column(
+                          Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                          verticalArrangement = Arrangement.spacedBy(12.dp),
+                      ) {
+                          if (store.widgetIds.isEmpty()) {
+                              Text("No widgets yet. Tap Add widget.", color = Color(0xFF9A9A9A))
+                          }
+                          store.widgetIds.toList().forEach { id ->
+                              val h = with(density) { api.heightPx(id).coerceIn(200, 1400).toDp() }
+                              Box(Modifier.fillMaxWidth().height(h)) {
+                                  AndroidView(
+                                      factory = { c -> api.createView(id) ?: View(c) },
+                                      modifier = Modifier.fillMaxSize(),
+                                  )
+                                  Box(
+                                      Modifier
+                                          .align(Alignment.TopEnd)
+                                          .padding(6.dp)
+                                          .clip(CircleShape)
+                                          .background(Color(0x99000000))
+                                          .clickable { api.remove(id) }
+                                          .padding(horizontal = 10.dp, vertical = 4.dp)
+                                  ) {
+                                      Text("\u2715", color = Color.White)
+                                  }
+                              }
+                          }
+                      }
+                      Button(onClick = { choosing = true }) { Text("Add widget") }
+                  }
+              }
+          }
+
+          @Composable
           fun Pill(label: String, selected: Boolean, onClick: () -> Unit) {
               Box(
                   Modifier
@@ -704,11 +1298,13 @@ jobs:
           fun CustomizeScreen(
               store: Store,
               onDraw: () -> Unit,
+              onWidgets: () -> Unit,
               onWallpaper: (Uri, Int) -> Unit,
               onClose: () -> Unit,
           ) {
               var picked by remember { mutableStateOf<Uri?>(null) }
               val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { picked = it }
+              val buddies = listOf("blob", "\uD83D\uDC38", "\uD83D\uDC31", "\uD83D\uDC36", "\uD83E\uDD16", "\uD83D\uDC7B", "\uD83D\uDC80", "\uD83E\uDD20", "\uD83D\uDC19", "off")
 
               Column(
                   Modifier
@@ -733,12 +1329,36 @@ jobs:
                           Pill(t.name, store.themeIndex == i) { store.setTheme(i) }
                       }
                   }
-                  ClockFace(clockThemes[store.themeIndex], store.doodle, Modifier.size(300.dp, 160.dp))
+                  ClockFace(store.theme, store.doodle, Modifier.size(300.dp, 160.dp))
                   Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                       Button(onClick = onDraw) { Text("Draw your own") }
                       if (store.doodle.isNotEmpty()) {
                           OutlinedButton(onClick = { store.saveDoodle(emptyList()) }) { Text("Clear drawing") }
                       }
+                  }
+
+                  Text("Little buddy", color = Color(0xFF9A9A9A))
+                  Row(
+                      Modifier.horizontalScroll(rememberScrollState()),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                      buddies.forEach { b ->
+                          val label = when (b) {
+                              "blob" -> "Blob"
+                              "off" -> "Off"
+                              else -> b
+                          }
+                          Pill(label, store.buddy == b) { store.setBuddy(b) }
+                      }
+                  }
+                  Text("Drag it and let go to fling it. Tap it to make it hop.", color = Color(0xFF9A9A9A), fontSize = 12.sp)
+
+                  Text("App list", color = Color(0xFF9A9A9A))
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Pill(if (store.showIcons) "Icons: on" else "Icons: off", store.showIcons) {
+                          store.setIcons(!store.showIcons)
+                      }
+                      Pill("Widgets", false) { onWidgets() }
                   }
 
                   Text("Wallpaper", color = Color(0xFF9A9A9A))
@@ -757,6 +1377,7 @@ jobs:
                           }) { Text("Both") }
                       }
                   }
+                  Spacer(Modifier.height(24.dp))
               }
           }
 
@@ -790,7 +1411,7 @@ jobs:
                           .clip(RoundedCornerShape(12.dp))
                           .background(Color(0x22FFFFFF))
                   ) {
-                      ClockFace(clockThemes[store.themeIndex], lines, Modifier.fillMaxSize())
+                      ClockFace(store.theme, lines, Modifier.fillMaxSize())
                       Box(
                           Modifier
                               .fillMaxSize()
@@ -973,4 +1594,3 @@ jobs:
           tag_name: build-${{ github.run_number }}
           files: app/build/outputs/apk/debug/app-debug.apk
           
-       
