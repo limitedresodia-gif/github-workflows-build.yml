@@ -386,7 +386,7 @@ jobs:
               val best = counts.entries
                   .sortedWith(compareByDescending<Map.Entry<Int, Int>> { it.value }.thenByDescending { it.key })
                   .firstOrNull()?.key
-              return (best?.toString() ?: "") to code
+             return (best?.toString() ?: "") to code
           }
 
           fun runOcr(ctx: Context, uri: Uri, done: (String, String) -> Unit) {
@@ -486,7 +486,7 @@ jobs:
                   p.edit().putBoolean("icons", on).apply()
               }
 
-              fun setBuddy(kind: String) {
+              fun chooseBuddy(kind: String) {
                   buddy = kind
                   p.edit().putString("buddy", kind).apply()
               }
@@ -519,6 +519,7 @@ jobs:
                   p.edit().putString("balances", balances.entries.joinToString(";") { it.key + ":" + it.value }).apply()
               }
           }
+
           class WidgetApi(
               val providers: () -> List<AppWidgetProviderInfo>,
               val add: (AppWidgetProviderInfo) -> Unit,
@@ -1348,7 +1349,7 @@ jobs:
                               "off" -> "Off"
                               else -> b
                           }
-                          Pill(label, store.buddy == b) { store.setBuddy(b) }
+                          Pill(label, store.buddy == b) { store.chooseBuddy(b) }
                       }
                   }
                   Text("Drag it and let go to fling it. Tap it to make it hop.", color = Color(0xFF9A9A9A), fontSize = 12.sp)
