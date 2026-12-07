@@ -445,4 +445,532 @@ jobs:
                   Thread {
                       val msg = try {
                           val bmp = decodeBitmap(uri) ?: error("unreadable")
-                          WallpaperManager.getInstance(this).setBitmap(bmp, nu
+                          WallpaperManager.getInstance(this).setBitmap(bmp, null, true, flags)
+                          "Wallpaper updated"
+                      } catch (e: Exception) {
+                          "Couldn't set that wallpaper"
+                      }
+                      runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+                  }.start()
+              }
+          }
+
+          @Composable
+          fun LauncherRoot(
+              store: Store,
+              apps: List<AppEntry>,
+              onLaunch: (AppEntry) -> Unit,
+              onWallpaper: (Uri, Int) -> Unit,
+          ) {
+              var screen by remember { mutableStateOf(Screen.HOME) }
+              BackHandler(enabled = screen != Screen.HOME) {
+                  screen = if (screen == Screen.DRAW) Screen.CUSTOMIZE else Screen.HOME
+              }
+              Box(Modifier.fillMaxSize().background(Color(0x66000000))) {
+                  when (screen) {
+                      Screen.HOME -> HomeScreen(
+                          store = store,
+                          apps = apps,
+                          onLaunch = onLaunch,
+                          openCustomize = { screen = Screen.CUSTOMIZE },
+                          openMoney = { screen = Screen.MONEY },
+                      )
+                      Screen.CUSTOMIZE -> CustomizeScreen(
+                          store = store,
+                          onDraw = { screen = Screen.DRAW },
+                          onWallpaper = onWallpaper,
+                          onClose = { screen = Screen.HOME },
+                      )
+                      Screen.DRAW -> DrawScreen(store) { screen = Screen.CUSTOMIZE }
+                      Screen.MONEY -> MoneyScreen(store) { screen = Screen.HOME }
+                  }
+              }
+          }
+
+          @Composable
+          fun rememberNow(): State<LocalTime> {
+              val now = remember { mutableStateOf(LocalTime.now()) }
+              LaunchedEffect(Unit) {
+                  while (true) {
+                      now.value = LocalTime.now()
+                      delay(15_000)
+                  }
+              }
+              return now
+          }
+
+          fun DrawScope.drawDoodle(lines: List<Line>) {
+              lines.forEach { l ->
+                  if (l.pts.size == 1) {
+                      drawCircle(
+                          Color(l.color),
+                          3.dp.toPx(),
+                          Offset(l.pts[0].x * size.width, l.pts[0].y * size.height),
+                      )
+                  } else if (l.pts.size > 1) {
+                      val path = Path()
+                      l.pts.forEachIndexed { i, pt ->
+                          val x = pt.x * size.width
+                          val y = pt.y * size.height
+                          if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                      }
+                      drawPath(
+                          path,
+                          Color(l.color),
+                          style = Stroke(width = 4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                      )
+                  }
+              }
+          }
+
+          @Composable
+          fun ClockFace(theme: ClockTheme, lines: List<Line>, modifier: Modifier = Modifier) {
+              val now by rememberNow()
+              Box(modifier) {
+                  Canvas(Modifier.fillMaxSize()) { drawDoodle(lines) }
+                  Column(Modifier.padding(start = 4.dp, top = 8.dp)) {
+                      Text(
+                          now.format(DateTimeFormatter.ofPattern("H:mm")),
+                          color = theme.color,
+                          fontFamily = theme.family,
+                          fontWeight = theme.weight,
+                          fontStyle = if (theme.italic) FontStyle.Italic else FontStyle.Normal,
+                          fontSize = theme.size.sp,
+                      )
+                      Text(
+                          LocalDate.now().format(DateTimeFormatter.ofPattern("EEEE, MMMM d")),
+                          color = Color(0xFFB0B0B0),
+                          fontSize = 14.sp,
+                      )
+                  }
+              }
+          }
+
+          @OptIn(ExperimentalFoundationApi::class)
+          @Composable
+          fun HomeScreen(
+              store: Store,
+              apps: List<AppEntry>,
+              onLaunch: (AppEntry) -> Unit,
+              openCustomize: () -> Unit,
+              openMoney: () -> Unit,
+          ) {
+              val letters = ('A'..'Z').toList()
+              var active by remember { mutableStateOf<Char?>(null) }
+              var touching by remember { mutableStateOf(false) }
+              var touchY by remember { mutableStateOf(0f) }
+              var stripH by remember { mutableStateOf(1f) }
+              val reveal by animateFloatAsState(if (touching) 1f else 0f, label = "reveal")
+              val haptic = LocalHapticFeedback.current
+
+              LaunchedEffect(active) {
+                  if (active != null) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+              }
+              BackHandler(enabled = active != null) { active = null }
+
+              val shown = active
+                  ?.let { c -> apps.filter { it.label.firstOrNull()?.uppercaseChar() == c } }
+                  ?: store.favs.mapNotNull { pkg -> apps.firstOrNull { it.pkg == pkg } }
+
+              fun letterAt(y: Float, h: Int): Char =
+                  letters[(y / h * letters.size).toInt().coerceIn(0, letters.lastIndex)]
+
+              val currency = store.homeCurrency
+              val saved = store.balances[currency]
+
+              Box(
+                  Modifier
+                      .fillMaxSize()
+                      .systemBarsPadding()
+                      .padding(horizontal = 24.dp, vertical = 16.dp)
+              ) {
+                  ClockFace(
+                      clockThemes[store.themeIndex],
+                      store.doodle,
+                      Modifier
+                          .size(300.dp, 160.dp)
+                          .combinedClickable(onClick = { active = null }, onLongClick = openCustomize),
+                  )
+
+                  Row(
+                      Modifier
+                          .align(Alignment.TopEnd)
+                          .clip(RoundedCornerShape(50))
+                          .background(Color(0x33FFFFFF))
+                          .clickable { openMoney() }
+                          .padding(horizontal = 12.dp, vertical = 6.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                      Text(
+                          if (saved == null) "\uD83D\uDC37 Savings" else "\uD83D\uDC37 " + "%,.2f %s".format(saved, currency),
+                          color = Color.White,
+                          fontSize = 14.sp,
+                      )
+                  }
+
+                  Column(
+                      Modifier
+                          .align(Alignment.BottomStart)
+                          .padding(end = 64.dp),
+                      verticalArrangement = Arrangement.spacedBy(4.dp),
+                  ) {
+                      active?.let {
+                          Text(it.toString(), color = Color(0xFF999999), fontSize = 56.sp)
+                      }
+                      if (shown.isEmpty()) {
+                          Text(
+                              if (active == null) "Long-press an app to pin it here" else "No apps",
+                              color = Color(0xFF999999),
+                              fontSize = 16.sp,
+                          )
+                      }
+                      shown.take(7).forEach { app ->
+                          Text(
+                              app.label,
+                              color = Color.White,
+                              fontSize = 28.sp,
+                              maxLines = 1,
+                              modifier = Modifier.combinedClickable(
+                                  onClick = { onLaunch(app); active = null },
+                                  onLongClick = { store.toggleFav(app.pkg) },
+                              ),
+                          )
+                      }
+                  }
+
+                  Column(
+                      Modifier
+                          .align(Alignment.CenterEnd)
+                          .fillMaxHeight(0.7f)
+                          .width(40.dp)
+                          .onSizeChanged { stripH = it.height.toFloat() }
+                          .pointerInput(Unit) {
+                              awaitEachGesture {
+                                  val down = awaitFirstDown()
+                                  touching = true
+                                  touchY = down.position.y
+                                  active = letterAt(down.position.y, size.height)
+                                  do {
+                                      val event = awaitPointerEvent()
+                                      val change = event.changes.firstOrNull() ?: break
+                                      touchY = change.position.y
+                                      active = letterAt(change.position.y, size.height)
+                                      change.consume()
+                                  } while (event.changes.any { it.pressed })
+                                  touching = false
+                              }
+                          },
+                  ) {
+                      letters.forEachIndexed { i, c ->
+                          val pos = touchY / stripH * letters.size - 0.5f
+                          val d = i - pos
+                          val f = exp(-(d * d) / 5f) * reveal
+                          Box(
+                              Modifier
+                                  .weight(1f)
+                                  .fillMaxWidth()
+                                  .graphicsLayer {
+                                      translationX = -f * 52.dp.toPx()
+                                      scaleX = 1f + f * 0.9f
+                                      scaleY = 1f + f * 0.9f
+                                  },
+                              contentAlignment = Alignment.Center,
+                          ) {
+                              Text(
+                                  c.toString(),
+                                  fontSize = 11.sp,
+                                  color = lerp(Color(0xFF8A8A8A), Color.White, f.coerceIn(0f, 1f)),
+                              )
+                          }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun Pill(label: String, selected: Boolean, onClick: () -> Unit) {
+              Box(
+                  Modifier
+                      .clip(RoundedCornerShape(50))
+                      .background(if (selected) Color.White else Color(0x33FFFFFF))
+                      .clickable { onClick() }
+                      .padding(horizontal = 14.dp, vertical = 8.dp)
+              ) {
+                  Text(label, color = if (selected) Color.Black else Color.White)
+              }
+          }
+
+          @Composable
+          fun CustomizeScreen(
+              store: Store,
+              onDraw: () -> Unit,
+              onWallpaper: (Uri, Int) -> Unit,
+              onClose: () -> Unit,
+          ) {
+              var picked by remember { mutableStateOf<Uri?>(null) }
+              val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { picked = it }
+
+              Column(
+                  Modifier
+                      .fillMaxSize()
+                      .background(Color(0xFF101010))
+                      .systemBarsPadding()
+                      .verticalScroll(rememberScrollState())
+                      .padding(20.dp),
+                  verticalArrangement = Arrangement.spacedBy(16.dp),
+              ) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text("Customize", fontSize = 24.sp, color = Color.White, modifier = Modifier.weight(1f))
+                      TextButton(onClick = onClose) { Text("Done") }
+                  }
+
+                  Text("Clock style", color = Color(0xFF9A9A9A))
+                  Row(
+                      Modifier.horizontalScroll(rememberScrollState()),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                      clockThemes.forEachIndexed { i, t ->
+                          Pill(t.name, store.themeIndex == i) { store.setTheme(i) }
+                      }
+                  }
+                  ClockFace(clockThemes[store.themeIndex], store.doodle, Modifier.size(300.dp, 160.dp))
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Button(onClick = onDraw) { Text("Draw your own") }
+                      if (store.doodle.isNotEmpty()) {
+                          OutlinedButton(onClick = { store.saveDoodle(emptyList()) }) { Text("Clear drawing") }
+                      }
+                  }
+
+                  Text("Wallpaper", color = Color(0xFF9A9A9A))
+                  Button(onClick = {
+                      picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                  }) {
+                      Text(if (picked == null) "Choose a photo" else "Choose another photo")
+                  }
+                  picked?.let { uri ->
+                      Text("Set this photo as your", color = Color.White)
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          Button(onClick = { onWallpaper(uri, WallpaperManager.FLAG_SYSTEM) }) { Text("Home") }
+                          Button(onClick = { onWallpaper(uri, WallpaperManager.FLAG_LOCK) }) { Text("Lock") }
+                          Button(onClick = {
+                              onWallpaper(uri, WallpaperManager.FLAG_SYSTEM or WallpaperManager.FLAG_LOCK)
+                          }) { Text("Both") }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun DrawScreen(store: Store, onDone: () -> Unit) {
+              val lines = remember { mutableStateListOf<Line>().apply { addAll(store.doodle) } }
+              var color by remember { mutableStateOf(Color.White) }
+              val palette = listOf(
+                  Color.White,
+                  Color(0xFFFFC857),
+                  Color(0xFF40E0FF),
+                  Color(0xFFFF6B6B),
+                  Color(0xFF7CFFB2),
+                  Color(0xFFC792EA),
+              )
+
+              Column(
+                  Modifier
+                      .fillMaxSize()
+                      .background(Color(0xFF101010))
+                      .systemBarsPadding()
+                      .padding(20.dp),
+                  verticalArrangement = Arrangement.spacedBy(16.dp),
+              ) {
+                  Text("Draw your clock", fontSize = 24.sp, color = Color.White)
+                  Text("Sketch around the time. Your drawing sits behind the clock on the home screen.", color = Color(0xFF9A9A9A))
+
+                  Box(
+                      Modifier
+                          .size(300.dp, 160.dp)
+                          .clip(RoundedCornerShape(12.dp))
+                          .background(Color(0x22FFFFFF))
+                  ) {
+                      ClockFace(clockThemes[store.themeIndex], lines, Modifier.fillMaxSize())
+                      Box(
+                          Modifier
+                              .fillMaxSize()
+                              .pointerInput(Unit) {
+                                  detectDragGestures(
+                                      onDragStart = { o ->
+                                          lines.add(Line(color.toArgb(), listOf(Offset(o.x / size.width, o.y / size.height))))
+                                      },
+                                      onDrag = { change, _ ->
+                                          change.consume()
+                                          if (lines.isNotEmpty()) {
+                                              val last = lines.last()
+                                              lines[lines.lastIndex] = last.copy(
+                                                  pts = last.pts + Offset(
+                                                      change.position.x / size.width,
+                                                      change.position.y / size.height,
+                                                  )
+                                              )
+                                          }
+                                      },
+                                  )
+                              }
+                      )
+                  }
+
+                  Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                      palette.forEach { c ->
+                          Box(
+                              Modifier
+                                  .size(if (color == c) 40.dp else 30.dp)
+                                  .clip(CircleShape)
+                                  .background(c)
+                                  .clickable { color = c }
+                          )
+                      }
+                  }
+
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      OutlinedButton(onClick = { if (lines.isNotEmpty()) lines.removeAt(lines.lastIndex) }) { Text("Undo") }
+                      OutlinedButton(onClick = { lines.clear() }) { Text("Clear") }
+                      Button(onClick = {
+                          store.saveDoodle(lines.toList())
+                          onDone()
+                      }) { Text("Save") }
+                  }
+              }
+          }
+
+          @Composable
+          fun EntryDialog(store: Store, add: Boolean, amount0: String, currency0: String, onDismiss: () -> Unit) {
+              var amount by remember { mutableStateOf(amount0) }
+              var cur by remember { mutableStateOf(currency0.ifBlank { store.homeCurrency }) }
+              var error by remember { mutableStateOf("") }
+
+              AlertDialog(
+                  onDismissRequest = onDismiss,
+                  title = { Text(if (add) "Add money" else "Lost money") },
+                  text = {
+                      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                          OutlinedTextField(
+                              value = amount,
+                              onValueChange = { amount = it; error = "" },
+                              label = { Text("Amount") },
+                              singleLine = true,
+                              keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                          )
+                          OutlinedTextField(
+                              value = cur,
+                              onValueChange = { cur = it.uppercase().take(3); error = "" },
+                              label = { Text("Currency code, like USD") },
+                              singleLine = true,
+                          )
+                          if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+                      }
+                  },
+                  confirmButton = {
+                      TextButton(onClick = {
+                          val v = amount.replace(',', '.').toDoubleOrNull()
+                          val code = cur.trim().uppercase()
+                          when {
+                              v == null || v <= 0.0 -> error = "Enter an amount"
+                              code.length != 3 -> error = "Enter a 3-letter currency code"
+                              !add && v > (store.balances[code] ?: 0.0) -> error = "That's more than your $code balance"
+                              else -> {
+                                  store.change(code, if (add) v else -v)
+                                  onDismiss()
+                              }
+                          }
+                      }) { Text(if (add) "Add" else "Subtract") }
+                  },
+                  dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+              )
+          }
+
+          @Composable
+          fun MoneyScreen(store: Store, onClose: () -> Unit) {
+              val ctx = LocalContext.current
+              var dialog by remember { mutableStateOf<Triple<Boolean, String, String>?>(null) }
+              var scanning by remember { mutableStateOf(false) }
+              var photoUri by remember { mutableStateOf<Uri?>(null) }
+              val camera = rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { ok ->
+                  val uri = photoUri
+                  if (ok && uri != null) {
+                      scanning = true
+                      runOcr(ctx, uri) { amount, code ->
+                          scanning = false
+                          dialog = Triple(true, amount, code)
+                      }
+                  }
+              }
+
+              Column(
+                  Modifier
+                      .fillMaxSize()
+                      .background(Color(0xFF101010))
+                      .systemBarsPadding()
+                      .verticalScroll(rememberScrollState())
+                      .padding(20.dp),
+                  verticalArrangement = Arrangement.spacedBy(16.dp),
+              ) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text("\uD83D\uDC37 Savings", fontSize = 24.sp, color = Color.White, modifier = Modifier.weight(1f))
+                      TextButton(onClick = onClose) { Text("Done") }
+                  }
+
+                  if (store.balances.isEmpty()) {
+                      Text("Nothing saved yet. Scan a bill or add an amount.", color = Color(0xFF9A9A9A))
+                  }
+                  store.balances.entries.sortedBy { it.key }.forEach { entry ->
+                      Row(
+                          Modifier
+                              .fillMaxWidth()
+                              .clip(RoundedCornerShape(12.dp))
+                              .background(Color(0x22FFFFFF))
+                              .clickable { store.setHome(entry.key) }
+                              .padding(16.dp),
+                          verticalAlignment = Alignment.CenterVertically,
+                      ) {
+                          Column(Modifier.weight(1f)) {
+                              Text(entry.key, color = Color.White, fontSize = 18.sp)
+                              if (entry.key == store.homeCurrency) {
+                                  Text("Shown on your home screen", color = Color(0xFF9A9A9A), fontSize = 12.sp)
+                              }
+                          }
+                          Text("%,.2f".format(entry.value), color = Color.White, fontSize = 22.sp)
+                      }
+                  }
+                  if (store.balances.size > 1) {
+                      Text("Tap a currency to show it on your home screen.", color = Color(0xFF9A9A9A), fontSize = 12.sp)
+                  }
+                  if (scanning) Text("Reading the photo\u2026", color = Color(0xFF9A9A9A))
+
+                  Button(onClick = {
+                      val dir = File(ctx.cacheDir, "images").apply { mkdirs() }
+                      val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", File(dir, "money.jpg"))
+                      photoUri = uri
+                      camera.launch(uri)
+                  }) { Text("Scan money with camera") }
+
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      OutlinedButton(onClick = { dialog = Triple(true, "", "") }) { Text("Add manually") }
+                      OutlinedButton(onClick = { dialog = Triple(false, "", "") }) { Text("I lost money") }
+                  }
+              }
+
+              dialog?.let { d ->
+                  EntryDialog(store, d.first, d.second, d.third) { dialog = null }
+              }
+          }
+          EOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MiniLauncher-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
+          
+       
