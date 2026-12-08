@@ -172,7 +172,10 @@ jobs:
           import androidx.activity.enableEdgeToEdge
           import androidx.activity.result.PickVisualMediaRequest
           import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.compose.animation.core.Animatable
+          import androidx.compose.animation.core.FastOutSlowInEasing
           import androidx.compose.animation.core.animateFloatAsState
+          import androidx.compose.animation.core.tween
           import androidx.compose.foundation.Canvas
           import androidx.compose.foundation.ExperimentalFoundationApi
           import androidx.compose.foundation.Image
@@ -200,6 +203,7 @@ jobs:
           import androidx.compose.foundation.layout.size
           import androidx.compose.foundation.layout.systemBarsPadding
           import androidx.compose.foundation.layout.width
+          import androidx.compose.foundation.layout.widthIn
           import androidx.compose.foundation.rememberScrollState
           import androidx.compose.foundation.shape.CircleShape
           import androidx.compose.foundation.shape.RoundedCornerShape
@@ -211,6 +215,7 @@ jobs:
           import androidx.compose.material3.MaterialTheme
           import androidx.compose.material3.OutlinedButton
           import androidx.compose.material3.OutlinedTextField
+          import androidx.compose.material3.Slider
           import androidx.compose.material3.Text
           import androidx.compose.material3.TextButton
           import androidx.compose.material3.darkColorScheme
@@ -224,11 +229,13 @@ jobs:
           import androidx.compose.runtime.mutableStateMapOf
           import androidx.compose.runtime.mutableStateOf
           import androidx.compose.runtime.remember
+          import androidx.compose.runtime.rememberCoroutineScope
           import androidx.compose.runtime.setValue
           import androidx.compose.runtime.withFrameNanos
           import androidx.compose.ui.Alignment
           import androidx.compose.ui.Modifier
           import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.draw.rotate
           import androidx.compose.ui.focus.FocusRequester
           import androidx.compose.ui.focus.focusRequester
           import androidx.compose.ui.geometry.Offset
@@ -256,6 +263,7 @@ jobs:
           import androidx.compose.ui.text.font.FontFamily
           import androidx.compose.ui.text.font.FontStyle
           import androidx.compose.ui.text.font.FontWeight
+          import androidx.compose.ui.text.style.TextOverflow
           import androidx.compose.ui.text.input.ImeAction
           import androidx.compose.ui.text.input.KeyboardType
           import androidx.compose.ui.unit.Dp
@@ -277,6 +285,9 @@ jobs:
           import kotlin.math.exp
           import kotlin.math.roundToInt
           import kotlin.random.Random
+          import kotlin.math.hypot
+          import kotlin.math.sin
+          import kotlinx.coroutines.launch
 
           data class AppEntry(val label: String, val pkg: String, val icon: ImageBitmap? = null)
 
@@ -386,7 +397,7 @@ jobs:
               val best = counts.entries
                   .sortedWith(compareByDescending<Map.Entry<Int, Int>> { it.value }.thenByDescending { it.key })
                   .firstOrNull()?.key
-             return (best?.toString() ?: "") to code
+              return (best?.toString() ?: "") to code
           }
 
           fun runOcr(ctx: Context, uri: Uri, done: (String, String) -> Unit) {
@@ -456,14 +467,54 @@ jobs:
               var homeCurrency by mutableStateOf(p.getString("home", "USD") ?: "USD")
               var showIcons by mutableStateOf(p.getBoolean("icons", true))
               var buddy by mutableStateOf(p.getString("buddy", "blob") ?: "blob")
+              var clockSize by mutableIntStateOf(p.getInt("cSize", 0))
+              var clockColor by mutableIntStateOf(p.getInt("cColor", 0))
+              var clockFamily by mutableStateOf(p.getString("cFamily", "theme") ?: "theme")
+              var clockWeight by mutableStateOf(p.getString("cWeight", "theme") ?: "theme")
+              var clockItalic by mutableStateOf(p.getString("cItalic", "theme") ?: "theme")
+              var clockGlow by mutableStateOf(p.getString("cGlow", "theme") ?: "theme")
+              val wheelWords = mutableStateListOf<String>()
 
               val theme: ClockTheme
-                  get() = clockThemes.getOrElse(themeIndex) { clockThemes[0] }
+                  get() {
+                      val b = clockThemes.getOrElse(themeIndex) { clockThemes[0] }
+                      val color = if (clockColor != 0) Color(clockColor) else b.color
+                      val family = when (clockFamily) {
+                          "sans" -> FontFamily.SansSerif
+                          "serif" -> FontFamily.Serif
+                          "mono" -> FontFamily.Monospace
+                          "cursive" -> FontFamily.Cursive
+                          else -> b.family
+                      }
+                      val weight = when (clockWeight) {
+                          "thin" -> FontWeight.Thin
+                          "light" -> FontWeight.Light
+                          "normal" -> FontWeight.Normal
+                          "bold" -> FontWeight.Bold
+                          "black" -> FontWeight.Black
+                          else -> b.weight
+                      }
+                      val italic = when (clockItalic) {
+                          "on" -> true
+                          "off" -> false
+                          else -> b.italic
+                      }
+                      val glow = when (clockGlow) {
+                          "on" -> color
+                          "off" -> null
+                          else -> b.glow
+                      }
+                      val size = if (clockSize > 0) clockSize else b.size
+                      return b.copy(color = color, family = family, weight = weight, italic = italic, glow = glow, size = size)
+                  }
 
               init {
                   favs.addAll(p.getString("favs", "").orEmpty().split(",").filter { it.isNotBlank() })
                   doodle.addAll(decodeDoodle(p.getString("doodle", "").orEmpty()))
                   widgetIds.addAll(p.getString("widgets", "").orEmpty().split(",").mapNotNull { it.toIntOrNull() })
+                  wheelWords.addAll(
+                      p.getString("wheel", "Pizza|Tacos|Sushi|Burgers|Pasta|Salad").orEmpty().split("|").filter { it.isNotBlank() }
+                  )
                   p.getString("balances", "").orEmpty().split(";").forEach { entry ->
                       val kv = entry.split(":")
                       val amount = kv.getOrNull(1)?.toDoubleOrNull()
@@ -494,6 +545,31 @@ jobs:
               fun setHome(code: String) {
                   homeCurrency = code
                   p.edit().putString("home", code).apply()
+              }
+
+              fun saveClock() {
+                  p.edit()
+                      .putInt("cSize", clockSize)
+                      .putInt("cColor", clockColor)
+                      .putString("cFamily", clockFamily)
+                      .putString("cWeight", clockWeight)
+                      .putString("cItalic", clockItalic)
+                      .putString("cGlow", clockGlow)
+                      .apply()
+              }
+
+              fun resetClock() {
+                  clockSize = 0
+                  clockColor = 0
+                  clockFamily = "theme"
+                  clockWeight = "theme"
+                  clockItalic = "theme"
+                  clockGlow = "theme"
+                  saveClock()
+              }
+
+              fun saveWheel() {
+                  p.edit().putString("wheel", wheelWords.joinToString("|")).apply()
               }
 
               fun saveDoodle(lines: List<Line>) {
@@ -528,7 +604,7 @@ jobs:
               val heightPx: (Int) -> Int,
           )
 
-          enum class Screen { HOME, CUSTOMIZE, DRAW, MONEY, SEARCH, WIDGETS }
+          enum class Screen { HOME, CUSTOMIZE, DRAW, MONEY, SEARCH, WIDGETS, EXTRAS }
 
           class LauncherActivity : ComponentActivity() {
 
@@ -643,7 +719,7 @@ jobs:
                   }
               }
 
-              private fun cancelPendingWidget() {
+                            private fun cancelPendingWidget() {
                   if (pendingWidget != -1) widgetHost.deleteAppWidgetId(pendingWidget)
                   pendingWidget = -1
               }
@@ -703,6 +779,7 @@ jobs:
                           openMoney = { screen = Screen.MONEY },
                           openSearch = { screen = Screen.SEARCH },
                           openWidgets = { screen = Screen.WIDGETS },
+                          openExtras = { screen = Screen.EXTRAS },
                       )
                       Screen.CUSTOMIZE -> CustomizeScreen(
                           store = store,
@@ -715,6 +792,7 @@ jobs:
                       Screen.MONEY -> MoneyScreen(store) { screen = Screen.HOME }
                       Screen.SEARCH -> SearchScreen(apps, store.showIcons, onLaunch) { screen = Screen.HOME }
                       Screen.WIDGETS -> WidgetsScreen(store, widgets) { screen = Screen.HOME }
+                      Screen.EXTRAS -> ExtrasScreen(store) { screen = Screen.HOME }
                   }
                   if (store.buddy != "off") Buddy(store.buddy, box)
               }
@@ -783,7 +861,7 @@ jobs:
                   Canvas(Modifier.fillMaxSize()) { drawDoodle(lines) }
                   Column(Modifier.padding(start = 4.dp, top = 8.dp)) {
                       if (theme.pixel) {
-                          PixelTime(now.format(DateTimeFormatter.ofPattern("H:mm")), theme.color)
+                          PixelTime(now.format(DateTimeFormatter.ofPattern("H:mm")), theme.color, (theme.size * 7f / 48f).dp)
                       } else {
                           val time = now.format(DateTimeFormatter.ofPattern(if (theme.h12) "h:mm a" else "H:mm"))
                           Text(
@@ -848,6 +926,7 @@ jobs:
               openMoney: () -> Unit,
               openSearch: () -> Unit,
               openWidgets: () -> Unit,
+              openExtras: () -> Unit,
           ) {
               val letters = ('A'..'Z').toList()
               var active by remember { mutableStateOf<Char?>(null) }
@@ -903,9 +982,10 @@ jobs:
                           store.doodle,
                           Modifier
                               .padding(top = 8.dp)
-                              .size(300.dp, 160.dp)
+                              .size(300.dp, 140.dp)
                               .combinedClickable(onClick = { active = null }, onLongClick = openCustomize),
                       )
+                      Chip("\u2728 Extras", openExtras)
                   }
 
                   Column(
@@ -991,8 +1071,13 @@ jobs:
               var y by remember { mutableFloatStateOf(0f) }
               var vx by remember { mutableFloatStateOf(0f) }
               var vy by remember { mutableFloatStateOf(0f) }
+              var tx by remember { mutableFloatStateOf(0f) }
+              var ty by remember { mutableFloatStateOf(0f) }
+              var phase by remember { mutableFloatStateOf(0f) }
+              var shake by remember { mutableFloatStateOf(0f) }
               var dragging by remember { mutableStateOf(false) }
               var moving by remember { mutableStateOf(false) }
+              var walking by remember { mutableStateOf(false) }
               var blink by remember { mutableStateOf(false) }
               val tracker = remember { VelocityTracker() }
 
@@ -1010,41 +1095,76 @@ jobs:
                       blink = false
                   }
               }
+              LaunchedEffect(dragging) {
+                  while (dragging) {
+                      withFrameNanos { shake = it / 1_000_000_000f }
+                  }
+              }
               LaunchedEffect(box) {
                   var last = 0L
                   while (true) {
-                      if (!moving || dragging || x < 0f) {
+                      if (dragging || x < 0f) {
                           last = 0L
                           delay(80)
+                      } else if (!moving && !walking) {
+                          last = 0L
+                          val wait = Random.nextLong(2500, 6000)
+                          var waited = 0L
+                          while (waited < wait && !dragging && !moving) {
+                              delay(100)
+                              waited += 100
+                          }
+                          if (!dragging && !moving && box.width > 0) {
+                              tx = Random.nextFloat() * (box.width - sizePx).coerceAtLeast(1f)
+                              ty = Random.nextFloat() * (box.height - sizePx).coerceAtLeast(1f)
+                              walking = true
+                          }
                       } else {
                           withFrameNanos { now ->
                               if (last != 0L) {
                                   val dt = ((now - last) / 1_000_000_000f).coerceAtMost(0.05f)
-                                  x += vx * dt
-                                  y += vy * dt
-                                  val maxX = box.width - sizePx
-                                  val maxY = box.height - sizePx
-                                  if (x < 0f) {
-                                      x = 0f
-                                      vx = abs(vx) * 0.8f
-                                  } else if (x > maxX) {
-                                      x = maxX
-                                      vx = -abs(vx) * 0.8f
-                                  }
-                                  if (y < 0f) {
-                                      y = 0f
-                                      vy = abs(vy) * 0.8f
-                                  } else if (y > maxY) {
-                                      y = maxY
-                                      vy = -abs(vy) * 0.8f
-                                  }
-                                  val k = exp(-0.8f * dt)
-                                  vx *= k
-                                  vy *= k
-                                  if (abs(vx) + abs(vy) < 8f) {
-                                      vx = 0f
-                                      vy = 0f
-                                      moving = false
+                                  phase += dt * 14f
+                                  if (moving) {
+                                      x += vx * dt
+                                      y += vy * dt
+                                      val maxX = box.width - sizePx
+                                      val maxY = box.height - sizePx
+                                      if (x < 0f) {
+                                          x = 0f
+                                          vx = abs(vx) * 0.8f
+                                      } else if (x > maxX) {
+                                          x = maxX
+                                          vx = -abs(vx) * 0.8f
+                                      }
+                                      if (y < 0f) {
+                                          y = 0f
+                                          vy = abs(vy) * 0.8f
+                                      } else if (y > maxY) {
+                                          y = maxY
+                                          vy = -abs(vy) * 0.8f
+                                      }
+                                      val k = exp(-0.8f * dt)
+                                      vx *= k
+                                      vy *= k
+                                      if (abs(vx) + abs(vy) < 8f) {
+                                          vx = 0f
+                                          vy = 0f
+                                          moving = false
+                                      }
+                                  } else if (walking) {
+                                      val dx = tx - x
+                                      val dy = ty - y
+                                      val dist = hypot(dx, dy)
+                                      if (dist < 8f) {
+                                          walking = false
+                                          vx = 0f
+                                          vy = 0f
+                                      } else {
+                                          vx = dx / dist * 220f
+                                          vy = dy / dist * 220f
+                                          x += vx * dt
+                                          y += vy * dt
+                                      }
                                   }
                               }
                               last = now
@@ -1059,10 +1179,16 @@ jobs:
                       .size(72.dp)
                       .graphicsLayer {
                           alpha = if (x < 0f) 0f else 1f
-                          rotationZ = (vx / 60f).coerceIn(-25f, 25f)
+                          val s = if (dragging) sin(shake * 70f) else 0f
+                          val wobble = if (walking) sin(phase) * 8f else 0f
+                          val tilt = if (moving) (vx / 60f).coerceIn(-25f, 25f) else 0f
+                          rotationZ = tilt + wobble + s * 12f
+                          translationX = s * 4.dp.toPx()
+                          translationY = if (walking) -abs(sin(phase)) * 6.dp.toPx() else 0f
                       }
                       .pointerInput(Unit) {
                           detectTapGestures(onTap = {
+                              walking = false
                               vy = -1100f
                               moving = true
                           })
@@ -1071,6 +1197,8 @@ jobs:
                           detectDragGestures(
                               onDragStart = {
                                   dragging = true
+                                  moving = false
+                                  walking = false
                                   vx = 0f
                                   vy = 0f
                                   tracker.resetTracking()
@@ -1097,15 +1225,21 @@ jobs:
                       Canvas(Modifier.fillMaxSize()) {
                           val w = size.width
                           val h = size.height
+                          val scared = dragging
                           drawCircle(Color(0xFF2E7D32), w * 0.11f, Offset(w * 0.35f, h * 0.92f))
                           drawCircle(Color(0xFF2E7D32), w * 0.11f, Offset(w * 0.65f, h * 0.92f))
                           drawCircle(Color(0xFF66BB6A), w * 0.42f, Offset(w * 0.5f, h * 0.52f))
                           drawCircle(Color(0xFFA5D6A7), w * 0.24f, Offset(w * 0.5f, h * 0.66f))
+                          drawCircle(Color(0xFFFF80AB), w * 0.06f, Offset(w * 0.66f, h * 0.16f))
+                          drawCircle(Color(0xFFFF80AB), w * 0.06f, Offset(w * 0.78f, h * 0.16f))
+                          drawCircle(Color(0xFFF50057), w * 0.035f, Offset(w * 0.72f, h * 0.16f))
                           val lookX = (vx / 2000f).coerceIn(-1f, 1f) * w * 0.035f
                           val lookY = (vy / 2000f).coerceIn(-1f, 1f) * w * 0.035f
                           listOf(0.36f, 0.64f).forEach { ex ->
-                              drawCircle(Color.White, w * 0.11f, Offset(w * ex, h * 0.42f))
-                              if (!blink) {
+                              drawCircle(Color.White, if (scared) w * 0.13f else w * 0.11f, Offset(w * ex, h * 0.42f))
+                              if (scared) {
+                                  drawCircle(Color.Black, w * 0.025f, Offset(w * ex, h * 0.42f))
+                              } else if (!blink) {
                                   drawCircle(Color.Black, w * 0.05f, Offset(w * ex + lookX, h * 0.42f + lookY))
                               } else {
                                   drawLine(
@@ -1116,18 +1250,23 @@ jobs:
                                   )
                               }
                           }
-                          drawArc(
-                              Color.Black,
-                              20f,
-                              140f,
-                              false,
-                              Offset(w * 0.4f, h * 0.5f),
-                              Size(w * 0.2f, h * 0.12f),
-                              style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round),
-                          )
+                          if (scared) {
+                              drawOval(Color.Black, Offset(w * 0.44f, h * 0.58f), Size(w * 0.12f, h * 0.16f))
+                              drawCircle(Color(0xFF4FC3F7), w * 0.04f, Offset(w * 0.86f, h * 0.3f))
+                          } else {
+                              drawArc(
+                                  Color.Black,
+                                  20f,
+                                  140f,
+                                  false,
+                                  Offset(w * 0.4f, h * 0.5f),
+                                  Size(w * 0.2f, h * 0.12f),
+                                  style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round),
+                              )
+                          }
                       }
                   } else {
-                      Text(kind, fontSize = 48.sp)
+                      Text(if (dragging) "\uD83D\uDE31" else kind, fontSize = 48.sp)
                   }
               }
           }
@@ -1330,13 +1469,15 @@ jobs:
                           Pill(t.name, store.themeIndex == i) { store.setTheme(i) }
                       }
                   }
-                  ClockFace(store.theme, store.doodle, Modifier.size(300.dp, 160.dp))
+                  ClockFace(store.theme, store.doodle, Modifier.size(300.dp, 140.dp))
                   Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                       Button(onClick = onDraw) { Text("Draw your own") }
                       if (store.doodle.isNotEmpty()) {
                           OutlinedButton(onClick = { store.saveDoodle(emptyList()) }) { Text("Clear drawing") }
                       }
                   }
+
+                  ClockStyleControls(store)
 
                   Text("Little buddy", color = Color(0xFF9A9A9A))
                   Row(
@@ -1408,7 +1549,7 @@ jobs:
 
                   Box(
                       Modifier
-                          .size(300.dp, 160.dp)
+                          .size(300.dp, 140.dp)
                           .clip(RoundedCornerShape(12.dp))
                           .background(Color(0x22FFFFFF))
                   ) {
@@ -1580,6 +1721,364 @@ jobs:
 
               dialog?.let { d ->
                   EntryDialog(store, d.first, d.second, d.third) { dialog = null }
+              }
+          }
+
+          @Composable
+          fun Choice(title: String, options: List<Pair<String, String>>, selected: String, onSelect: (String) -> Unit) {
+              Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                  Text(title, color = Color(0xFF9A9A9A), fontSize = 13.sp)
+                  Row(
+                      Modifier.horizontalScroll(rememberScrollState()),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                      options.forEach { (value, label) ->
+                          Pill(label, selected == value) { onSelect(value) }
+                      }
+                  }
+              }
+          }
+
+          @Composable
+          fun ClockStyleControls(store: Store) {
+              var hue by remember { mutableStateOf(0f) }
+              val swatches = listOf(
+                  Color.White,
+                  Color(0xFFFFC857),
+                  Color(0xFFFF8A65),
+                  Color(0xFFFF6B6B),
+                  Color(0xFFFF77C8),
+                  Color(0xFFC792EA),
+                  Color(0xFF40E0FF),
+                  Color(0xFF7CFFB2),
+                  Color(0xFFB9F6CA),
+                  Color(0xFF9AA0A6),
+              )
+              val shownSize = if (store.clockSize > 0) store.clockSize else store.theme.size
+
+              Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                  Text("Clock size: $shownSize", color = Color(0xFF9A9A9A), fontSize = 13.sp)
+                  Slider(
+                      value = shownSize.toFloat(),
+                      onValueChange = { store.clockSize = it.roundToInt() },
+                      onValueChangeFinished = { store.saveClock() },
+                      valueRange = 24f..90f,
+                  )
+
+                  Text("Clock color", color = Color(0xFF9A9A9A), fontSize = 13.sp)
+                  Row(
+                      Modifier.horizontalScroll(rememberScrollState()),
+                      horizontalArrangement = Arrangement.spacedBy(10.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                      Pill("Theme", store.clockColor == 0) {
+                          store.clockColor = 0
+                          store.saveClock()
+                      }
+                      swatches.forEach { c ->
+                          Box(
+                              Modifier
+                                  .size(if (store.clockColor == c.toArgb()) 38.dp else 30.dp)
+                                  .clip(CircleShape)
+                                  .background(c)
+                                  .clickable {
+                                      store.clockColor = c.toArgb()
+                                      store.saveClock()
+                                  }
+                          )
+                      }
+                  }
+                  Slider(
+                      value = hue,
+                      onValueChange = {
+                          hue = it
+                          store.clockColor = Color.hsv(it, 0.85f, 1f).toArgb()
+                      },
+                      onValueChangeFinished = { store.saveClock() },
+                      valueRange = 0f..360f,
+                  )
+
+                  Choice(
+                      "Font",
+                      listOf("theme" to "Theme", "sans" to "Sans", "serif" to "Serif", "mono" to "Mono", "cursive" to "Cursive"),
+                      store.clockFamily,
+                  ) {
+                      store.clockFamily = it
+                      store.saveClock()
+                  }
+                  Choice(
+                      "Weight",
+                      listOf("theme" to "Theme", "thin" to "Thin", "light" to "Light", "normal" to "Normal", "bold" to "Bold", "black" to "Black"),
+                      store.clockWeight,
+                  ) {
+                      store.clockWeight = it
+                      store.saveClock()
+                  }
+                  Choice(
+                      "Italic",
+                      listOf("theme" to "Theme", "on" to "On", "off" to "Off"),
+                      store.clockItalic,
+                  ) {
+                      store.clockItalic = it
+                      store.saveClock()
+                  }
+                  Choice(
+                      "Glow",
+                      listOf("theme" to "Theme", "on" to "On", "off" to "Off"),
+                      store.clockGlow,
+                  ) {
+                      store.clockGlow = it
+                      store.saveClock()
+                  }
+                  OutlinedButton(onClick = { store.resetClock() }) { Text("Reset clock style") }
+              }
+          }
+
+          @Composable
+          fun ExtrasScreen(store: Store, onClose: () -> Unit) {
+              var tab by remember { mutableStateOf(0) }
+              Column(
+                  Modifier
+                      .fillMaxSize()
+                      .background(Color(0xFF101010))
+                      .systemBarsPadding()
+                      .imePadding()
+                      .verticalScroll(rememberScrollState())
+                      .padding(20.dp),
+                  verticalArrangement = Arrangement.spacedBy(16.dp),
+              ) {
+                  Row(verticalAlignment = Alignment.CenterVertically) {
+                      Text("Extras", fontSize = 24.sp, color = Color.White, modifier = Modifier.weight(1f))
+                      TextButton(onClick = onClose) { Text("Done") }
+                  }
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Pill("\uD83C\uDFB2 Dice", tab == 0) { tab = 0 }
+                      Pill("\uD83C\uDFA1 Wheel", tab == 1) { tab = 1 }
+                  }
+                  if (tab == 0) DiceTab() else WheelTab(store)
+              }
+          }
+
+          @Composable
+          fun DiceFace(value: Int, sides: Int, rolling: Boolean, onClick: () -> Unit) {
+              Box(
+                  Modifier
+                      .size(84.dp)
+                      .graphicsLayer { rotationZ = if (rolling) (Random.nextFloat() - 0.5f) * 30f else 0f }
+                      .clip(RoundedCornerShape(14.dp))
+                      .background(Color.White)
+                      .clickable { onClick() },
+                  contentAlignment = Alignment.Center,
+              ) {
+                  if (sides == 6) {
+                      Canvas(Modifier.fillMaxSize()) {
+                          val tl = Offset(0.25f, 0.25f)
+                          val tr = Offset(0.75f, 0.25f)
+                          val ml = Offset(0.25f, 0.5f)
+                          val mr = Offset(0.75f, 0.5f)
+                          val c = Offset(0.5f, 0.5f)
+                          val bl = Offset(0.25f, 0.75f)
+                          val br = Offset(0.75f, 0.75f)
+                          val pips = when (value) {
+                              1 -> listOf(c)
+                              2 -> listOf(tl, br)
+                              3 -> listOf(tl, c, br)
+                              4 -> listOf(tl, tr, bl, br)
+                              5 -> listOf(tl, tr, c, bl, br)
+                              else -> listOf(tl, tr, ml, mr, bl, br)
+                          }
+                          pips.forEach {
+                              drawCircle(
+                                  Color(0xFF222222),
+                                  size.width * 0.085f,
+                                  Offset(it.x * size.width, it.y * size.height),
+                              )
+                          }
+                      }
+                  } else {
+                      Text(value.toString(), color = Color.Black, fontSize = 32.sp, fontWeight = FontWeight.Bold)
+                  }
+              }
+          }
+
+          @Composable
+          fun DiceTab() {
+              var count by remember { mutableStateOf(2) }
+              var sides by remember { mutableStateOf(6) }
+              val values = remember { mutableStateListOf(1, 1, 1) }
+              var rolling by remember { mutableStateOf(false) }
+              val scope = rememberCoroutineScope()
+
+              fun roll() {
+                  if (rolling) return
+                  rolling = true
+                  scope.launch {
+                      repeat(10) {
+                          for (i in 0 until 3) values[i] = Random.nextInt(1, sides + 1)
+                          delay(70)
+                      }
+                      rolling = false
+                  }
+              }
+
+              Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                  Text("How many dice", color = Color(0xFF9A9A9A), fontSize = 13.sp)
+                  Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                      listOf(1, 2, 3).forEach { n -> Pill("$n", count == n) { count = n } }
+                  }
+                  Text("Sides", color = Color(0xFF9A9A9A), fontSize = 13.sp)
+                  Row(
+                      Modifier.horizontalScroll(rememberScrollState()),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                      listOf(4, 6, 8, 10, 12, 20).forEach { s -> Pill("d$s", sides == s) { sides = s } }
+                  }
+                  Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                      for (i in 0 until count) {
+                          DiceFace(values[i].coerceIn(1, sides), sides, rolling) { roll() }
+                      }
+                  }
+                  Text("Total: ${values.take(count).sum()}", color = Color.White, fontSize = 22.sp)
+                  Button(onClick = { roll() }) { Text("Roll") }
+              }
+          }
+
+          @Composable
+          fun WheelTab(store: Store) {
+              val words = store.wheelWords.map { it.ifBlank { "?" } }
+              val n = words.size.coerceAtLeast(1)
+              val sweep = 360f / n
+              val rot = remember { Animatable(0f) }
+              var spinning by remember { mutableStateOf(false) }
+              var result by remember { mutableStateOf("") }
+              val scope = rememberCoroutineScope()
+              val colors = listOf(
+                  Color(0xFFEF5350),
+                  Color(0xFFFFA726),
+                  Color(0xFFFFEE58),
+                  Color(0xFF66BB6A),
+                  Color(0xFF26C6DA),
+                  Color(0xFF5C6BC0),
+                  Color(0xFFAB47BC),
+                  Color(0xFFEC407A),
+              )
+
+              fun spin() {
+                  if (spinning || words.isEmpty()) return
+                  spinning = true
+                  result = ""
+                  scope.launch {
+                      val target = rot.value + 360f * Random.nextInt(5, 9) + Random.nextFloat() * 360f
+                      rot.animateTo(target, tween(4000, easing = FastOutSlowInEasing))
+                      val a = ((-rot.value % 360f) + 360f) % 360f
+                      result = words[(a / sweep).toInt().coerceIn(0, words.lastIndex)]
+                      spinning = false
+                  }
+              }
+
+              Column(
+                  Modifier.fillMaxWidth(),
+                  horizontalAlignment = Alignment.CenterHorizontally,
+                  verticalArrangement = Arrangement.spacedBy(16.dp),
+              ) {
+                  Box(Modifier.size(300.dp, 316.dp), contentAlignment = Alignment.BottomCenter) {
+                      Box(
+                          Modifier
+                              .size(300.dp)
+                              .graphicsLayer { rotationZ = rot.value }
+                              .clip(CircleShape)
+                              .clickable { spin() }
+                      ) {
+                          Canvas(Modifier.fillMaxSize()) {
+                              words.forEachIndexed { i, _ ->
+                                  drawArc(
+                                      colors[i % colors.size],
+                                      -90f + i * sweep,
+                                      sweep,
+                                      true,
+                                      Offset.Zero,
+                                      size,
+                                  )
+                              }
+                          }
+                          words.forEachIndexed { i, w ->
+                              Box(
+                                  Modifier
+                                      .fillMaxSize()
+                                      .graphicsLayer { rotationZ = (i + 0.5f) * sweep },
+                                  contentAlignment = Alignment.TopCenter,
+                              ) {
+                                  Text(
+                                      w,
+                                      color = Color.Black,
+                                      fontSize = 14.sp,
+                                      maxLines = 1,
+                                      overflow = TextOverflow.Ellipsis,
+                                      modifier = Modifier
+                                          .padding(top = 70.dp)
+                                          .widthIn(max = 100.dp)
+                                          .rotate(90f),
+                                  )
+                              }
+                          }
+                      }
+                      Canvas(
+                          Modifier
+                              .align(Alignment.TopCenter)
+                              .size(28.dp)
+                      ) {
+                          val tri = Path().apply {
+                              moveTo(0f, 0f)
+                              lineTo(size.width, 0f)
+                              lineTo(size.width / 2f, size.height)
+                              close()
+                          }
+                          drawPath(tri, Color.White)
+                      }
+                  }
+
+                  Text(
+                      if (result.isEmpty()) "Tap the wheel or Spin" else "\uD83C\uDF89 $result",
+                      color = Color.White,
+                      fontSize = 22.sp,
+                  )
+                  Button(onClick = { spin() }) { Text("Spin") }
+
+                  Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                      Text("Words on the wheel", color = Color(0xFF9A9A9A), fontSize = 13.sp)
+                      store.wheelWords.forEachIndexed { i, w ->
+                          Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                              OutlinedTextField(
+                                  value = w,
+                                  onValueChange = {
+                                      store.wheelWords[i] = it.replace("|", "")
+                                      store.saveWheel()
+                                  },
+                                  singleLine = true,
+                                  modifier = Modifier.weight(1f),
+                              )
+                              if (store.wheelWords.size > 2) {
+                                  TextButton(onClick = {
+                                      store.wheelWords.removeAt(i)
+                                      store.saveWheel()
+                                  }) { Text("\u2715") }
+                              }
+                          }
+                      }
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          if (store.wheelWords.size < 12) {
+                              OutlinedButton(onClick = {
+                                  store.wheelWords.add("New")
+                                  store.saveWheel()
+                              }) { Text("Add word") }
+                          }
+                          OutlinedButton(onClick = {
+                              store.wheelWords.clear()
+                              store.wheelWords.addAll(listOf("Pizza", "Tacos", "Sushi", "Burgers", "Pasta", "Salad"))
+                              store.saveWheel()
+                          }) { Text("Reset") }
+                      }
+                  }
               }
           }
           EOF
