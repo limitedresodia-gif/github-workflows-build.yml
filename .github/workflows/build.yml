@@ -50,7 +50,10 @@ jobs:
           EOF
           cat > gradle.properties <<'EOF'
           android.useAndroidX=true
-          org.gradle.jvmargs=-Xmx2g
+          org.gradle.jvmargs=-Xmx3g
+          org.gradle.parallel=true
+          org.gradle.caching=true
+          android.nonTransitiveRClass=true
           EOF
           cat > app/build.gradle.kts <<'EOF'
           plugins {
@@ -67,8 +70,12 @@ jobs:
                   applicationId = "com.example.minilauncher"
                   minSdk = 26
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "1.1"
+
+                  ndk {
+                      abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+                  }
               }
 
               compileOptions {
@@ -81,6 +88,26 @@ jobs:
               buildFeatures {
                   compose = true
               }
+
+              buildTypes {
+                  release {
+                      isMinifyEnabled = true
+                      isShrinkResources = true
+                      proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+                      signingConfig = signingConfigs.getByName("debug")
+                  }
+              }
+
+              lint {
+                  checkReleaseBuilds = false
+                  abortOnError = false
+              }
+
+              packaging {
+                  resources {
+                      excludes += "/META-INF/{AL2.0,LGPL2.1}"
+                  }
+              }
           }
 
           dependencies {
@@ -92,21 +119,23 @@ jobs:
               implementation("com.google.mlkit:text-recognition:16.0.0")
           }
           EOF
+          cat > app/proguard-rules.pro <<'EOF'
+          -dontwarn com.google.mlkit.**
+          -dontwarn com.google.android.gms.**
+          -dontwarn org.jetbrains.annotations.**
+          -keep class com.example.minilauncher.** { *; }
+          EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
               <uses-permission android:name="android.permission.SET_WALLPAPER" />
-              <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.VIBRATE" />
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
               <queries>
                   <intent>
                       <action android:name="android.intent.action.MAIN" />
                       <category android:name="android.intent.category.LAUNCHER" />
-                  </intent>
-                  <intent>
-                      <action android:name="android.intent.action.TTS_SERVICE" />
                   </intent>
               </queries>
 
@@ -152,12 +181,33 @@ jobs:
           <?xml version="1.0" encoding="utf-8"?>
           <paths>
               <cache-path name="images" path="images/" />
+              <cache-path name="audio" path="audio/" />
           </paths>
           EOF
           cat > app/src/main/java/com/example/minilauncher/LauncherActivity.kt <<'EOF'
           package com.example.minilauncher
 
+          import android.Manifest
           import android.app.Activity
+          import android.content.pm.PackageManager
+          import android.media.AudioFormat
+          import android.media.AudioRecord
+          import android.media.AudioTrack
+          import android.media.MediaRecorder
+          import androidx.compose.runtime.DisposableEffect
+          import androidx.compose.ui.graphics.drawscope.rotate as rotateDraw
+          import java.util.concurrent.atomic.AtomicBoolean
+          import kotlin.math.cos
+          import kotlin.math.tanh
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+          import android.content.BroadcastReceiver
+          import android.content.IntentFilter
+          import androidx.compose.ui.graphics.BlendMode
+          import androidx.compose.ui.graphics.ColorFilter
+          import androidx.compose.ui.graphics.ColorMatrix
+          import androidx.compose.ui.graphics.Shape
+          import androidx.core.content.ContextCompat
           import android.app.WallpaperManager
           import android.media.AudioAttributes
           import android.media.SoundPool
@@ -468,14 +518,14 @@ jobs:
               return bmp
           }
 
-          fun loadApps(ctx: Context): List<AppEntry> {
+          fun loadApps(ctx: Context, withIcons: Boolean = true): List<AppEntry> {
               val pm = ctx.packageManager
               val main = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
               return pm.queryIntentActivities(main, 0)
                   .filter { it.activityInfo.packageName != ctx.packageName }
                   .distinctBy { it.activityInfo.packageName }
                   .map {
-                      val icon = try {
+                      val icon = if (!withIcons) null else try {
                           it.loadIcon(pm).toBitmapSafe(128).asImageBitmap()
                       } catch (e: Exception) {
                           null
@@ -502,12 +552,11 @@ jobs:
               var clockItalic by mutableStateOf(p.getString("cItalic", "theme") ?: "theme")
               var clockGlow by mutableStateOf(p.getString("cGlow", "theme") ?: "theme")
               val wheels = mutableStateListOf<WheelData>()
-              val chat = mutableStateListOf<Pair<String, String>>()
-              var botsOn by mutableStateOf(p.getBoolean("botsOn", true))
-              var botVoice by mutableStateOf(p.getBoolean("botVoice", false))
-              var apiKey by mutableStateOf(p.getString("apiKey", "") ?: "")
-              var lastDrink by mutableStateOf(p.getLong("lastDrink", 0L))
-              var visible by mutableStateOf(true)
+              val top5 = mutableStateListOf<String>()
+              var iconSize by mutableIntStateOf(p.getInt("iSize", 34))
+              var iconColor by mutableIntStateOf(p.getInt("iColor", 0))
+              var iconStyle by mutableStateOf(p.getString("iStyle", "original") ?: "original")
+              var iconShape by mutableStateOf(p.getString("iShape", "none") ?: "none")
               var soundOn by mutableStateOf(p.getBoolean("sound", true))
               var letterSize by mutableIntStateOf(p.getInt("lSize", 11))
               var letterColor by mutableIntStateOf(p.getInt("lColor", 0))
@@ -564,18 +613,8 @@ jobs:
                       wheels.add(WheelData("Wheel 1", if (old.size >= 2) old else listOf("Pizza", "Tacos", "Sushi")))
                   }
                   if (wheels.isEmpty()) wheels.add(WheelData("Wheel 1", listOf("Yes", "No", "Maybe")))
-                  runCatching {
-                      val arr = JSONArray(p.getString("chat", "[]"))
-                      for (i in 0 until arr.length()) {
-                          val o = arr.getJSONObject(i)
-                          chat.add(o.getString("r") to o.getString("t"))
-                      }
-                  }
                   Sfx.enabled = soundOn
-                  if (botsOn && lastDrink == 0L) {
-                      lastDrink = System.currentTimeMillis()
-                      saveBots()
-                  }
+                  top5.addAll(p.getString("top5", "").orEmpty().split(",").filter { it.isNotBlank() }.take(5))
                   p.getString("balances", "").orEmpty().split(";").forEach { entry ->
                       val kv = entry.split(":")
                       val amount = kv.getOrNull(1)?.toDoubleOrNull()
@@ -655,28 +694,6 @@ jobs:
                   saveLetters()
               }
 
-              fun saveBots() {
-                  p.edit()
-                      .putBoolean("botsOn", botsOn)
-                      .putBoolean("botVoice", botVoice)
-                      .putString("apiKey", apiKey)
-                      .putLong("lastDrink", lastDrink)
-                      .commit()
-              }
-
-              fun toggleBots() {
-                  botsOn = !botsOn
-                  if (botsOn) lastDrink = System.currentTimeMillis()
-                  Sfx.play(if (botsOn) "toggle_on" else "toggle_off")
-                  saveBots()
-              }
-
-              fun toggleVoice() {
-                  botVoice = !botVoice
-                  Sfx.play(if (botVoice) "toggle_on" else "toggle_off")
-                  saveBots()
-              }
-
               fun toggleSound() {
                   soundOn = !soundOn
                   Sfx.enabled = soundOn
@@ -684,25 +701,39 @@ jobs:
                   p.edit().putBoolean("sound", soundOn).commit()
               }
 
-              fun drank() {
-                  lastDrink = System.currentTimeMillis()
-                  Sfx.play("bloop")
-                  saveBots()
+              fun saveIcons() {
+                  p.edit()
+                      .putInt("iSize", iconSize)
+                      .putInt("iColor", iconColor)
+                      .putString("iStyle", iconStyle)
+                      .putString("iShape", iconShape)
+                      .commit()
               }
 
-              fun minutesSinceDrink(): Long = (System.currentTimeMillis() - lastDrink) / 60000L
-
-              fun addChat(role: String, text: String) {
-                  chat.add(role to text)
-                  while (chat.size > 30) chat.removeAt(0)
-                  val arr = JSONArray()
-                  chat.forEach { arr.put(JSONObject().put("r", it.first).put("t", it.second)) }
-                  p.edit().putString("chat", arr.toString()).commit()
+              fun applyIconPreset(pr: IconPreset) {
+                  iconStyle = pr.style
+                  iconColor = pr.color
+                  iconShape = pr.shape
+                  Sfx.play("tap")
+                  saveIcons()
               }
 
-              fun clearChat() {
-                  chat.clear()
-                  p.edit().putString("chat", "[]").commit()
+              private fun saveTop5() {
+                  p.edit().putString("top5", top5.joinToString(",")).commit()
+              }
+
+              fun addTop5(pkg: String) {
+                  if (top5.size < 5 && !top5.contains(pkg)) {
+                      top5.add(pkg)
+                      Sfx.play("pin")
+                      saveTop5()
+                  }
+              }
+
+              fun removeTop5(pkg: String) {
+                  top5.remove(pkg)
+                  Sfx.play("delete")
+                  saveTop5()
               }
 
               fun saveDoodle(lines: List<Line>) {
@@ -740,7 +771,7 @@ jobs:
               val heightPx: (Int) -> Int,
           )
 
-          enum class Screen { HOME, CUSTOMIZE, DRAW, MONEY, SEARCH, EXTRAS, BOTS }
+          enum class Screen { HOME, CUSTOMIZE, DRAW, MONEY, SEARCH, EXTRAS }
 
           class LauncherActivity : ComponentActivity() {
 
@@ -748,9 +779,7 @@ jobs:
               private lateinit var widgetHost: AppWidgetHost
               private lateinit var widgetMgr: AppWidgetManager
               private var pendingWidget = -1
-              private var tts: TextToSpeech? = null
-              private var ttsReady = false
-              private val botModel = "claude-haiku-5-5"
+              private var pkgReceiver: BroadcastReceiver? = null
               private var apps by mutableStateOf(emptyList<AppEntry>())
 
               private companion object {
@@ -772,20 +801,22 @@ jobs:
                       heightPx = { id -> widgetMgr.getAppWidgetInfo(id)?.minHeight ?: 0 },
                   )
                   Sfx.init(this)
-                  tts = TextToSpeech(this) { status ->
-                      if (status == TextToSpeech.SUCCESS) {
-                          ttsReady = true
-                          tts?.language = Locale.getDefault()
+                  val receiver = object : BroadcastReceiver() {
+                      override fun onReceive(context: Context?, intent: Intent?) {
+                          refreshApps()
                       }
                   }
-                  val botApi = BotApi(
-                      chat = { history, system, onReply -> askClaude(history, system, onReply) },
-                      speak = ::speakOut,
-                      buzz = ::buzz,
-                  )
+                  pkgReceiver = receiver
+                  val filter = IntentFilter().apply {
+                      addAction(Intent.ACTION_PACKAGE_ADDED)
+                      addAction(Intent.ACTION_PACKAGE_REMOVED)
+                      addAction(Intent.ACTION_PACKAGE_REPLACED)
+                      addDataScheme("package")
+                  }
+                  ContextCompat.registerReceiver(this, receiver, filter, ContextCompat.RECEIVER_EXPORTED)
                   setContent {
                       MaterialTheme(colorScheme = darkColorScheme()) {
-                          LauncherRoot(store, apps, api, botApi, ::launch, ::setWallpaper)
+                          LauncherRoot(store, apps, api, ::launch, ::setWallpaper)
                       }
                   }
               }
@@ -810,74 +841,26 @@ jobs:
 
               override fun onResume() {
                   super.onResume()
-                  store.visible = true
-                  Thread {
-                      val list = loadApps(this)
-                      runOnUiThread { apps = list }
-                  }.start()
+                  if (apps.isEmpty()) refreshApps()
               }
 
-              override fun onPause() {
-                  super.onPause()
-                  store.visible = false
+              private fun refreshApps() {
+                  Thread {
+                      val quick = loadApps(this, false)
+                      runOnUiThread { apps = quick }
+                      val full = loadApps(this, true)
+                      runOnUiThread { apps = full }
+                  }.start()
               }
 
               override fun onDestroy() {
                   super.onDestroy()
-                  tts?.shutdown()
+                  pkgReceiver?.let { unregisterReceiver(it) }
               }
 
               private fun launch(app: AppEntry) {
                   Sfx.play("pop")
                   packageManager.getLaunchIntentForPackage(app.pkg)?.let { startActivity(it) }
-              }
-
-              private fun speakOut(text: String) {
-                  if (ttsReady) tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "bots")
-              }
-
-              private fun buzz() {
-                  val v = getSystemService(Vibrator::class.java)
-                  v?.vibrate(VibrationEffect.createOneShot(350, VibrationEffect.DEFAULT_AMPLITUDE))
-                  Sfx.play("alert")
-              }
-
-              private fun askClaude(history: List<Pair<String, String>>, system: String, onReply: (String) -> Unit) {
-                  val key = store.apiKey
-                  Thread {
-                      val reply = try {
-                          val msgs = JSONArray()
-                          history.takeLast(12).dropWhile { it.first != "user" }.forEach { (role, text) ->
-                              msgs.put(JSONObject().put("role", role).put("content", text))
-                          }
-                          val body = JSONObject()
-                              .put("model", botModel)
-                              .put("max_tokens", 300)
-                              .put("system", system)
-                              .put("messages", msgs)
-                          val conn = URL("https://api.anthropic.com/v1/messages").openConnection() as HttpURLConnection
-                          conn.requestMethod = "POST"
-                          conn.connectTimeout = 15000
-                          conn.readTimeout = 30000
-                          conn.doOutput = true
-                          conn.setRequestProperty("content-type", "application/json")
-                          conn.setRequestProperty("x-api-key", key)
-                          conn.setRequestProperty("anthropic-version", "2023-06-01")
-                          conn.outputStream.use { it.write(body.toString().toByteArray()) }
-                          val code = conn.responseCode
-                          val ok = code in 200..299
-                          val text = (if (ok) conn.inputStream else conn.errorStream)
-                              ?.bufferedReader()?.use { it.readText() } ?: ""
-                          if (ok) {
-                              JSONObject(text).getJSONArray("content").getJSONObject(0).getString("text")
-                          } else {
-                              "Bzzt... the AI said no (error $code). Check my AI key."
-                          }
-                      } catch (e: Exception) {
-                          "Bzzt... I can't reach my brain right now."
-                      }
-                      runOnUiThread { onReply(reply) }
-                  }.start()
               }
 
               private fun decodeBitmap(uri: Uri): Bitmap? {
@@ -965,92 +948,25 @@ jobs:
               }
           }
 
-          class BotApi(
-              val chat: (List<Pair<String, String>>, String, (String) -> Unit) -> Unit,
-              val speak: (String) -> Unit,
-              val buzz: () -> Unit,
-          )
-
-          val botLines = listOf(
-              "Bzzt! You are doing great.",
-              "Tiny reminder: stretch your shoulders.",
-              "Beep boop. Sip some water when you can.",
-              "We are guarding your screen edges!",
-              "Psst. Take a deep breath.",
-          )
-
           @Composable
           fun LauncherRoot(
               store: Store,
               apps: List<AppEntry>,
               widgets: WidgetApi,
-              bots: BotApi,
               onLaunch: (AppEntry) -> Unit,
               onWallpaper: (Uri, Int) -> Unit,
           ) {
               var screen by remember { mutableStateOf(Screen.HOME) }
               var box by remember { mutableStateOf(IntSize.Zero) }
-              var alert by remember { mutableStateOf(false) }
-              var shaking by remember { mutableStateOf(false) }
-              var shakeT by remember { mutableFloatStateOf(0f) }
-              var bubble by remember { mutableStateOf<String?>(null) }
 
               BackHandler(enabled = screen != Screen.HOME) {
                   screen = if (screen == Screen.DRAW) Screen.CUSTOMIZE else Screen.HOME
-              }
-
-              LaunchedEffect(store.botsOn, store.lastDrink) {
-                  if (!store.botsOn) {
-                      alert = false
-                      return@LaunchedEffect
-                  }
-                  while (true) {
-                      val overdue = System.currentTimeMillis() - store.lastDrink > 60L * 60L * 1000L
-                      if (!overdue) {
-                          alert = false
-                          delay(30_000)
-                      } else if (!store.visible) {
-                          delay(2_000)
-                      } else {
-                          if (!alert) {
-                              alert = true
-                              if (store.botVoice) bots.speak("Hey! It has been an hour. Time to drink some water!")
-                          }
-                          bots.buzz()
-                          shaking = true
-                          val end = System.nanoTime() + 1_500_000_000L
-                          while (System.nanoTime() < end) {
-                              withFrameNanos { shakeT = it / 1_000_000_000f }
-                          }
-                          shaking = false
-                          delay(18_000)
-                      }
-                  }
-              }
-
-              LaunchedEffect(store.botsOn) {
-                  while (store.botsOn) {
-                      delay(Random.nextLong(120_000, 240_000))
-                      if (store.visible && !alert && screen == Screen.HOME) {
-                          val line = botLines.random()
-                          bubble = line
-                          if (store.botVoice) bots.speak(line)
-                          delay(6_000)
-                          bubble = null
-                      }
-                  }
               }
 
               Box(
                   Modifier
                       .fillMaxSize()
                       .onSizeChanged { box = it }
-                      .graphicsLayer {
-                          if (shaking) {
-                              translationX = sin(shakeT * 90f) * 10.dp.toPx()
-                              translationY = sin(shakeT * 73f) * 6.dp.toPx()
-                          }
-                      }
                       .background(Color(0x66000000))
               ) {
                   when (screen) {
@@ -1065,51 +981,15 @@ jobs:
                       )
                       Screen.CUSTOMIZE -> CustomizeScreen(
                           store = store,
+                          apps = apps,
                           onDraw = { screen = Screen.DRAW },
                           onWallpaper = onWallpaper,
                           onClose = { screen = Screen.HOME },
                       )
                       Screen.DRAW -> DrawScreen(store) { screen = Screen.CUSTOMIZE }
                       Screen.MONEY -> MoneyScreen(store) { screen = Screen.HOME }
-                      Screen.SEARCH -> SearchScreen(apps, store.showIcons, onLaunch) { screen = Screen.HOME }
-                      Screen.EXTRAS -> ExtrasScreen(store, widgets) { screen = Screen.HOME }
-                      Screen.BOTS -> BotsScreen(store, bots) { screen = Screen.HOME }
-                  }
-
-                  if (store.botsOn && screen == Screen.HOME) {
-                      BotSwarm(alert) { screen = Screen.BOTS }
-                  }
-
-                  bubble?.let { msg ->
-                      Box(
-                          Modifier
-                              .align(Alignment.BottomCenter)
-                              .systemBarsPadding()
-                              .padding(start = 24.dp, end = 24.dp, bottom = 96.dp)
-                              .clip(RoundedCornerShape(16.dp))
-                              .background(Color(0xE61C1C1C))
-                              .clickable { screen = Screen.BOTS }
-                              .padding(12.dp)
-                      ) {
-                          Text("\uD83E\uDD16 $msg", color = Color.White)
-                      }
-                  }
-
-                  if (alert) {
-                      Row(
-                          Modifier
-                              .align(Alignment.BottomCenter)
-                              .systemBarsPadding()
-                              .padding(start = 24.dp, end = 24.dp, bottom = 16.dp)
-                              .clip(RoundedCornerShape(16.dp))
-                              .background(Color(0xE6B71C1C))
-                              .padding(12.dp),
-                          verticalAlignment = Alignment.CenterVertically,
-                          horizontalArrangement = Arrangement.spacedBy(12.dp),
-                      ) {
-                          Text("\uD83D\uDCA7 Time to drink water!", color = Color.White, fontWeight = FontWeight.Bold)
-                          SButton(onClick = { store.drank() }) { Text("I drank") }
-                      }
+                      Screen.SEARCH -> SearchScreen(apps, store, onLaunch) { screen = Screen.HOME }
+                      Screen.EXTRAS -> ExtrasScreen(store, widgets, apps, onLaunch) { screen = Screen.HOME }
                   }
 
                   if (store.buddy != "off") Buddy(store.buddy, box)
@@ -1223,22 +1103,6 @@ jobs:
 
           @OptIn(ExperimentalFoundationApi::class)
           @Composable
-          fun AppRow(app: AppEntry, showIcon: Boolean, onClick: () -> Unit, onLongClick: (() -> Unit)? = null) {
-              Row(
-                  Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(12.dp),
-              ) {
-                  val icon = app.icon
-                  if (showIcon && icon != null) {
-                      Image(bitmap = icon, contentDescription = null, modifier = Modifier.size(34.dp))
-                  }
-                  Text(app.label, color = Color.White, fontSize = 28.sp, maxLines = 1)
-              }
-          }
-
-          @OptIn(ExperimentalFoundationApi::class)
-          @Composable
           fun HomeScreen(
               store: Store,
               apps: List<AppEntry>,
@@ -1248,12 +1112,7 @@ jobs:
               openSearch: () -> Unit,
               openExtras: () -> Unit,
           ) {
-              val letters = ('A'..'Z').toList()
               var active by remember { mutableStateOf<Char?>(null) }
-              var touching by remember { mutableStateOf(false) }
-              var touchY by remember { mutableStateOf(0f) }
-              var stripH by remember { mutableStateOf(1f) }
-              val reveal by animateFloatAsState(if (touching) 1f else 0f, label = "reveal")
               val haptic = LocalHapticFeedback.current
 
               LaunchedEffect(active) {
@@ -1268,12 +1127,8 @@ jobs:
                   ?.let { c -> apps.filter { it.label.firstOrNull()?.uppercaseChar() == c } }
                   ?: store.favs.mapNotNull { pkg -> apps.firstOrNull { it.pkg == pkg } }
 
-              fun letterAt(y: Float, h: Int): Char =
-                  letters[(y / h * letters.size).toInt().coerceIn(0, letters.lastIndex)]
-
               val currency = store.homeCurrency
               val saved = store.balances[currency]
-              val letterBase = if (store.letterColor != 0) Color(store.letterColor) else Color(0xFF8A8A8A)
 
               Box(
                   Modifier
@@ -1286,7 +1141,6 @@ jobs:
                           Modifier.fillMaxWidth(),
                           horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                       ) {
-                          Chip(if (store.botsOn) "\uD83E\uDD16 On" else "\uD83E\uDD16 Off") { store.toggleBots() }
                           Chip("\uD83D\uDD0D Search", openSearch)
                           Chip(
                               if (saved == null) "\uD83D\uDC37 Savings"
@@ -1324,68 +1178,244 @@ jobs:
                       shown.take(7).forEach { app ->
                           AppRow(
                               app,
-                              store.showIcons,
+                              store,
                               onClick = { onLaunch(app); active = null },
                               onLongClick = { store.toggleFav(app.pkg) },
                           )
                       }
                   }
 
-                  Column(
-                      Modifier
-                          .align(Alignment.CenterEnd)
-                          .fillMaxHeight(0.7f)
-                          .width(40.dp)
-                          .onSizeChanged { stripH = it.height.toFloat() }
-                          .pointerInput(Unit) {
-                              awaitEachGesture {
-                                  val down = awaitFirstDown()
-                                  touching = true
-                                  touchY = down.position.y
-                                  active = letterAt(down.position.y, size.height)
-                                  do {
-                                      val event = awaitPointerEvent()
-                                      val change = event.changes.firstOrNull() ?: break
-                                      touchY = change.position.y
-                                      active = letterAt(change.position.y, size.height)
-                                      change.consume()
-                                  } while (event.changes.any { it.pressed })
-                                  touching = false
-                              }
-                          },
-                  ) {
-                      letters.forEachIndexed { i, c ->
-                          val pos = touchY / stripH * letters.size - 0.5f
-                          val d = i - pos
-                          val f = exp(-(d * d) / 5f) * reveal
-                          Box(
-                              Modifier
-                                  .weight(1f)
-                                  .fillMaxWidth()
-                                  .graphicsLayer {
-                                      translationX = -f * 52.dp.toPx()
-                                      scaleX = 1f + f * 0.9f
-                                      scaleY = 1f + f * 0.9f
-                                  },
-                              contentAlignment = Alignment.Center,
-                          ) {
-                              Text(
-                                  c.toString(),
-                                  fontSize = store.letterSize.sp,
-                                  fontFamily = familyFor(store.letterFamily) ?: FontFamily.Default,
-                                  fontWeight = weightFor(store.letterWeight) ?: FontWeight.Normal,
-                                  color = lerp(letterBase, Color.White, f.coerceIn(0f, 1f)),
-                              )
-                          }
+                  LetterStrip(store, active, { c -> active = c }, Modifier.align(Alignment.CenterEnd))
+              }
+          }
+
+          val buddyMoods = listOf("neutral", "neutral", "happy", "sad", "angry", "bored", "annoyed")
+
+          // pose: 0 idle, 1 walk, 2 run, 3 sleep, 4 flying, 5 grabbed
+          fun DrawScope.drawApple(pose: Int, mood: String, t: Float, blink: Boolean) {
+              val w = size.width
+              val h = size.height
+              val sw = 2.2.dp.toPx()
+              val ink = Color(0xFF1A1A1A)
+              val outline = Color(0xFF5A1010)
+              val cx = w * 0.5f
+              val cy = h * (if (pose == 3) 0.54f else 0.46f)
+              val r = w * 0.26f
+
+              fun limb(x0: Float, y0: Float, angleDeg: Float, len: Float, foot: Float) {
+                  val a = angleDeg * 0.0174533f
+                  val x1 = x0 + sin(a) * len
+                  val y1 = y0 + cos(a) * len
+                  drawLine(ink, Offset(x0, y0), Offset(x1, y1), sw, StrokeCap.Round)
+                  if (foot != 0f) drawLine(ink, Offset(x1, y1), Offset(x1 + foot, y1), sw, StrokeCap.Round)
+              }
+
+              fun stitch(x: Float, y: Float, s: Float) {
+                  drawLine(ink, Offset(x - s, y - s), Offset(x + s, y + s), sw * 0.8f, StrokeCap.Round)
+                  drawLine(ink, Offset(x + s, y - s), Offset(x - s, y + s), sw * 0.8f, StrokeCap.Round)
+              }
+
+              // ---- limbs
+              val legLen = w * 0.2f
+              val armLen = w * 0.17f
+              val footL = w * 0.04f
+              val lx0 = cx - r * 0.4f
+              val rx0 = cx + r * 0.4f
+              val ly0 = cy + r * 0.9f
+              when (pose) {
+                  1 -> {
+                      val s = sin(t)
+                      limb(lx0, ly0, 25f * s, legLen, -footL)
+                      limb(rx0, ly0, -25f * s, legLen, footL)
+                      limb(cx - r * 0.98f, cy + r * 0.1f, -50f - 20f * s, armLen, 0f)
+                      limb(cx + r * 0.98f, cy + r * 0.1f, 50f - 20f * s, armLen, 0f)
+                  }
+                  2 -> {
+                      val s = sin(t * 1.6f)
+                      limb(lx0, ly0, 50f * s - 10f, legLen, -footL)
+                      limb(rx0, ly0, -50f * s + 10f, legLen, footL)
+                      limb(cx - r * 0.98f, cy, -120f + 25f * s, armLen, 0f)
+                      limb(cx + r * 0.98f, cy, 120f - 25f * s, armLen, 0f)
+                  }
+                  3 -> {
+                      limb(cx - r * 0.5f, cy + r * 0.85f, -80f, legLen, -footL)
+                      limb(cx + r * 0.5f, cy + r * 0.85f, 80f, legLen, footL)
+                  }
+                  4 -> {
+                      val s = sin(t * 2.2f)
+                      limb(lx0, ly0, 70f * s, legLen, 0f)
+                      limb(rx0, ly0, -70f * sin(t * 2.2f + 1f), legLen, 0f)
+                      limb(cx - r * 0.98f, cy, -150f + 40f * sin(t * 2.5f), armLen, 0f)
+                      limb(cx + r * 0.98f, cy, 150f - 40f * sin(t * 2.5f + 1f), armLen, 0f)
+                  }
+                  5 -> {
+                      limb(lx0, ly0, 8f * sin(t * 3f), legLen, 0f)
+                      limb(rx0, ly0, -8f * sin(t * 3f), legLen, 0f)
+                      limb(cx - r * 0.98f, cy - r * 0.1f, -165f + 8f * sin(t * 4f), armLen, 0f)
+                      limb(cx + r * 0.98f, cy - r * 0.1f, 165f - 8f * sin(t * 4f), armLen, 0f)
+                  }
+                  else -> {
+                      limb(lx0, ly0, -6f, legLen, -footL)
+                      limb(rx0, ly0, 6f, legLen, footL)
+                  }
+              }
+
+              // ---- body
+              drawCircle(Color(0xFFE53935), r, Offset(cx, cy))
+              drawCircle(outline, r, Offset(cx, cy), style = Stroke(sw))
+              drawCircle(Color(0x55FFFFFF), r * 0.16f, Offset(cx + r * 0.55f, cy - r * 0.5f))
+
+              // ---- stem and leaf ears
+              val top = cy - r
+              val stemTop = Offset(cx, top - r * 0.32f)
+              drawLine(Color(0xFF6D4C41), Offset(cx, top + r * 0.1f), stemTop, sw * 1.3f, StrokeCap.Round)
+              val flap = if (pose == 1 || pose == 2 || pose == 4) sin(t * 1.5f) * 10f else 0f
+              val leaf = Color(0xFF43A047)
+              rotateDraw(-45f - flap, stemTop) {
+                  drawOval(leaf, Offset(stemTop.x - r * 0.8f, stemTop.y - r * 0.18f), Size(r * 0.8f, r * 0.36f))
+                  drawOval(outline, Offset(stemTop.x - r * 0.8f, stemTop.y - r * 0.18f), Size(r * 0.8f, r * 0.36f), style = Stroke(sw * 0.7f))
+              }
+              rotateDraw(40f + flap, stemTop) {
+                  drawOval(leaf, Offset(stemTop.x, stemTop.y - r * 0.18f), Size(r * 0.8f, r * 0.36f))
+                  drawOval(outline, Offset(stemTop.x, stemTop.y - r * 0.18f), Size(r * 0.8f, r * 0.36f), style = Stroke(sw * 0.7f))
+              }
+
+              // ---- face
+              val ey = cy - r * 0.12f
+              val lx = cx - r * 0.38f
+              val rx = cx + r * 0.38f
+              val face = when (pose) {
+                  3 -> "sleep"
+                  5 -> "scared"
+                  else -> mood
+              }
+
+              when (face) {
+                  "sleep" -> drawArc(
+                      ink, 20f, 140f, false,
+                      Offset(lx - r * 0.2f, ey - r * 0.12f), Size(r * 0.4f, r * 0.25f),
+                      style = Stroke(sw, cap = StrokeCap.Round),
+                  )
+                  "scared" -> {
+                      drawCircle(Color.White, r * 0.2f, Offset(lx, ey))
+                      drawCircle(ink, r * 0.2f, Offset(lx, ey), style = Stroke(sw * 0.7f))
+                      drawCircle(ink, r * 0.05f, Offset(lx, ey))
+                  }
+                  "happy" -> drawArc(
+                      ink, 180f, 180f, true,
+                      Offset(lx - r * 0.18f, ey - r * 0.08f), Size(r * 0.36f, r * 0.36f),
+                  )
+                  "sad" -> rotateDraw(-18f, Offset(lx, ey)) {
+                      drawOval(ink, Offset(lx - r * 0.09f, ey - r * 0.2f), Size(r * 0.18f, r * 0.4f))
+                      drawCircle(Color.White, r * 0.035f, Offset(lx - r * 0.02f, ey - r * 0.1f))
+                  }
+                  "angry" -> {
+                      drawOval(ink, Offset(lx - r * 0.08f, ey - r * 0.28f), Size(r * 0.16f, r * 0.56f))
+                      drawLine(ink, Offset(lx - r * 0.2f, ey - r * 0.46f), Offset(lx + r * 0.14f, ey - r * 0.32f), sw, StrokeCap.Round)
+                  }
+                  "bored" -> {
+                      drawArc(ink, 0f, 180f, true, Offset(lx - r * 0.17f, ey - r * 0.12f), Size(r * 0.34f, r * 0.3f))
+                      drawLine(ink, Offset(lx - r * 0.2f, ey + r * 0.03f), Offset(lx + r * 0.2f, ey + r * 0.03f), sw, StrokeCap.Round)
+                      drawLine(ink, Offset(lx - r * 0.2f, ey - r * 0.2f), Offset(lx - r * 0.02f, ey - r * 0.24f), sw * 0.8f, StrokeCap.Round)
+                  }
+                  "annoyed" -> {
+                      drawCircle(ink, r * 0.2f, Offset(lx, ey))
+                      drawCircle(Color.White, r * 0.1f, Offset(lx, ey), style = Stroke(1.2.dp.toPx()))
+                      drawCircle(ink, r * 0.04f, Offset(lx, ey))
+                      val ax = lx - r * 0.5f
+                      val ay = ey - r * 0.55f
+                      val s2 = r * 0.12f
+                      val red = Color(0xFFD50000)
+                      drawLine(red, Offset(ax - s2, ay - s2 * 0.4f), Offset(ax + s2, ay - s2 * 0.4f), sw * 0.8f, StrokeCap.Round)
+                      drawLine(red, Offset(ax - s2, ay + s2 * 0.4f), Offset(ax + s2, ay + s2 * 0.4f), sw * 0.8f, StrokeCap.Round)
+                      drawLine(red, Offset(ax - s2 * 0.4f, ay - s2), Offset(ax - s2 * 0.4f, ay + s2), sw * 0.8f, StrokeCap.Round)
+                      drawLine(red, Offset(ax + s2 * 0.4f, ay - s2), Offset(ax + s2 * 0.4f, ay + s2), sw * 0.8f, StrokeCap.Round)
+                  }
+                  else -> {
+                      if (blink) {
+                          drawLine(ink, Offset(lx - r * 0.12f, ey), Offset(lx + r * 0.12f, ey), sw, StrokeCap.Round)
+                      } else {
+                          drawOval(ink, Offset(lx - r * 0.09f, ey - r * 0.22f), Size(r * 0.18f, r * 0.44f))
+                          drawCircle(Color.White, r * 0.035f, Offset(lx - r * 0.02f, ey - r * 0.1f))
                       }
                   }
+              }
+
+              // X eye
+              val xs = r * 0.15f
+              drawLine(ink, Offset(rx - xs, ey - xs), Offset(rx + xs, ey + xs), sw * 1.2f, StrokeCap.Round)
+              drawLine(ink, Offset(rx + xs, ey - xs), Offset(rx - xs, ey + xs), sw * 1.2f, StrokeCap.Round)
+              when (face) {
+                  "angry" -> drawLine(
+                      ink, Offset(rx + r * 0.16f, ey - r * 0.44f), Offset(rx - r * 0.12f, ey - r * 0.32f), sw, StrokeCap.Round,
+                  )
+                  "happy", "sad", "bored", "annoyed" ->
+                      drawCircle(ink, 1.6.dp.toPx(), Offset(rx + r * 0.12f, ey - r * 0.34f))
+                  "scared" -> drawCircle(Color(0xFF4FC3F7), r * 0.07f, Offset(rx + r * 0.3f, ey - r * 0.3f))
+                  else -> {}
+              }
+
+              // stitched mouth
+              val my = cy + r * 0.52f
+              when (face) {
+                  "scared" -> drawOval(ink, Offset(cx - r * 0.1f, my - r * 0.05f), Size(r * 0.2f, r * 0.28f))
+                  "sad" -> {
+                      drawArc(
+                          ink, 200f, 140f, false,
+                          Offset(cx - r * 0.5f, my - r * 0.1f), Size(r * 1.0f, r * 0.5f),
+                          style = Stroke(sw * 0.7f),
+                      )
+                      for (k in 0..4) {
+                          val u = 2f * (k / 4f) - 1f
+                          stitch(cx + u * r * 0.5f, my + r * 0.12f - r * 0.2f * (1f - u * u), r * 0.07f)
+                      }
+                  }
+                  "happy" -> {
+                      drawArc(
+                          ink, 20f, 140f, false,
+                          Offset(cx - r * 0.55f, my - r * 0.3f), Size(r * 1.1f, r * 0.7f),
+                          style = Stroke(sw),
+                      )
+                      for (k in 0..6) {
+                          val u = 2f * (k / 6f) - 1f
+                          stitch(cx + u * r * 0.5f, my + r * 0.05f + r * 0.18f * (1f - u * u), r * 0.07f)
+                      }
+                      for (k in 0..4) {
+                          val u = 2f * (k / 4f) - 1f
+                          stitch(cx + u * r * 0.4f, my - r * 0.08f + r * 0.1f * (1f - u * u), r * 0.06f)
+                      }
+                  }
+                  "angry" -> {
+                      drawLine(ink, Offset(cx - r * 0.5f, my), Offset(cx + r * 0.5f, my), sw * 1.4f, StrokeCap.Round)
+                      drawLine(ink, Offset(cx - r * 0.5f, my + r * 0.1f), Offset(cx + r * 0.5f, my + r * 0.1f), sw, StrokeCap.Round)
+                      for (k in 0..3) stitch(cx - r * 0.45f + k * r * 0.3f, my + r * 0.05f, r * 0.07f)
+                  }
+                  "bored" -> for (k in 0..2) stitch(cx - r * 0.2f + k * r * 0.2f, my + r * 0.05f, r * 0.05f)
+                  "annoyed" -> for (k in 0..6) {
+                      stitch(
+                          cx - r * 0.5f + k * r * 0.16f,
+                          my + (if (k % 2 == 0) -r * 0.05f else r * 0.06f),
+                          r * 0.09f,
+                      )
+                  }
+                  else -> for (k in 0..3) stitch(cx - r * 0.45f + k * r * 0.3f, my + r * 0.05f, r * 0.07f)
+              }
+
+              // z z z while sleeping
+              if (pose == 3) {
+                  val zx = cx + r * 0.9f
+                  val zy = cy - r * 0.9f
+                  val zs = r * 0.14f
+                  drawLine(ink, Offset(zx - zs, zy - zs), Offset(zx + zs, zy - zs), sw * 0.8f, StrokeCap.Round)
+                  drawLine(ink, Offset(zx + zs, zy - zs), Offset(zx - zs, zy + zs), sw * 0.8f, StrokeCap.Round)
+                  drawLine(ink, Offset(zx - zs, zy + zs), Offset(zx + zs, zy + zs), sw * 0.8f, StrokeCap.Round)
               }
           }
 
           @Composable
           fun Buddy(kind: String, box: IntSize) {
               val density = LocalDensity.current
-              val sizePx = with(density) { 72.dp.toPx() }
+              val sizePx = with(density) { 96.dp.toPx() }
               var x by remember { mutableFloatStateOf(-1f) }
               var y by remember { mutableFloatStateOf(0f) }
               var vx by remember { mutableFloatStateOf(0f) }
@@ -1397,7 +1427,11 @@ jobs:
               var dragging by remember { mutableStateOf(false) }
               var moving by remember { mutableStateOf(false) }
               var walking by remember { mutableStateOf(false) }
+              var running by remember { mutableStateOf(false) }
+              var sleeping by remember { mutableStateOf(false) }
               var blink by remember { mutableStateOf(false) }
+              var mood by remember { mutableStateOf("neutral") }
+              val clocks = remember { longArrayOf(System.currentTimeMillis(), 0L) }
               val tracker = remember { VelocityTracker() }
 
               LaunchedEffect(box) {
@@ -1419,6 +1453,18 @@ jobs:
                       withFrameNanos { shake = it / 1_000_000_000f }
                   }
               }
+              LaunchedEffect(Unit) {
+                  while (true) {
+                      delay(Random.nextLong(6000, 14000))
+                      val now = System.currentTimeMillis()
+                      if (dragging || now < clocks[1]) continue
+                      if (!moving && !walking && now - clocks[0] > 75_000L) {
+                          sleeping = true
+                      } else if (!sleeping) {
+                          mood = buddyMoods.random()
+                      }
+                  }
+              }
               LaunchedEffect(box) {
                   var last = 0L
                   while (true) {
@@ -1427,22 +1473,27 @@ jobs:
                           delay(80)
                       } else if (!moving && !walking) {
                           last = 0L
-                          val wait = Random.nextLong(2500, 6000)
-                          var waited = 0L
-                          while (waited < wait && !dragging && !moving) {
-                              delay(100)
-                              waited += 100
-                          }
-                          if (!dragging && !moving && box.width > 0) {
-                              tx = Random.nextFloat() * (box.width - sizePx).coerceAtLeast(1f)
-                              ty = Random.nextFloat() * (box.height - sizePx).coerceAtLeast(1f)
-                              walking = true
+                          if (sleeping) {
+                              delay(500)
+                          } else {
+                              val wait = Random.nextLong(2500, 6000)
+                              var waited = 0L
+                              while (waited < wait && !dragging && !moving && !sleeping) {
+                                  delay(100)
+                                  waited += 100
+                              }
+                              if (!dragging && !moving && !sleeping && box.width > 0) {
+                                  tx = Random.nextFloat() * (box.width - sizePx).coerceAtLeast(1f)
+                                  ty = Random.nextFloat() * (box.height - sizePx).coerceAtLeast(1f)
+                                  running = hypot(tx - x, ty - y) > 500f
+                                  walking = true
+                              }
                           }
                       } else {
                           withFrameNanos { now ->
                               if (last != 0L) {
                                   val dt = ((now - last) / 1_000_000_000f).coerceAtMost(0.05f)
-                                  phase += dt * 14f
+                                  phase += dt * (if (running) 20f else 14f)
                                   if (moving) {
                                       x += vx * dt
                                       y += vy * dt
@@ -1479,11 +1530,13 @@ jobs:
                                       val dist = hypot(dx, dy)
                                       if (dist < 8f) {
                                           walking = false
+                                          running = false
                                           vx = 0f
                                           vy = 0f
                                       } else {
-                                          vx = dx / dist * 220f
-                                          vy = dy / dist * 220f
+                                          val sp = if (running) 480f else 220f
+                                          vx = dx / dist * sp
+                                          vy = dy / dist * sp
                                           x += vx * dt
                                           y += vy * dt
                                       }
@@ -1498,19 +1551,25 @@ jobs:
               Box(
                   Modifier
                       .offset { IntOffset(x.roundToInt(), y.roundToInt()) }
-                      .size(72.dp)
+                      .size(96.dp)
                       .graphicsLayer {
                           alpha = if (x < 0f) 0f else 1f
                           val s = if (dragging) sin(shake * 70f) else 0f
-                          val wobble = if (walking) sin(phase) * 8f else 0f
-                          val tilt = if (moving) (vx / 60f).coerceIn(-25f, 25f) else 0f
-                          rotationZ = tilt + wobble + s * 12f
+                          val wobble = if (walking && !running) sin(phase) * 5f else 0f
+                          val lean = if (walking && running) (if (vx >= 0f) 12f else -12f) else 0f
+                          val tilt = if (moving) (vx / 40f).coerceIn(-35f, 35f) else 0f
+                          rotationZ = tilt + wobble + lean + s * 10f
                           translationX = s * 4.dp.toPx()
-                          translationY = if (walking) -abs(sin(phase)) * 6.dp.toPx() else 0f
+                          translationY = if (walking) -abs(sin(phase)) * (if (running) 8f else 5f).dp.toPx() else 0f
                       }
                       .pointerInput(Unit) {
                           detectTapGestures(onTap = {
                               walking = false
+                              running = false
+                              sleeping = false
+                              clocks[0] = System.currentTimeMillis()
+                              mood = "happy"
+                              clocks[1] = clocks[0] + 5000L
                               Sfx.play("hop")
                               vy = -1100f
                               moving = true
@@ -1523,6 +1582,9 @@ jobs:
                                   dragging = true
                                   moving = false
                                   walking = false
+                                  running = false
+                                  sleeping = false
+                                  clocks[0] = System.currentTimeMillis()
                                   vx = 0f
                                   vy = 0f
                                   tracker.resetTracking()
@@ -1539,6 +1601,8 @@ jobs:
                                   vy = v.y
                                   dragging = false
                                   moving = true
+                                  mood = "annoyed"
+                                  clocks[1] = System.currentTimeMillis() + 6000L
                                   Sfx.play("whoosh", 1.1f)
                               },
                               onDragCancel = { dragging = false },
@@ -1548,47 +1612,14 @@ jobs:
               ) {
                   if (kind == "blob") {
                       Canvas(Modifier.fillMaxSize()) {
-                          val w = size.width
-                          val h = size.height
-                          val scared = dragging
-                          drawCircle(Color(0xFF2E7D32), w * 0.11f, Offset(w * 0.35f, h * 0.92f))
-                          drawCircle(Color(0xFF2E7D32), w * 0.11f, Offset(w * 0.65f, h * 0.92f))
-                          drawCircle(Color(0xFF66BB6A), w * 0.42f, Offset(w * 0.5f, h * 0.52f))
-                          drawCircle(Color(0xFFA5D6A7), w * 0.24f, Offset(w * 0.5f, h * 0.66f))
-                          drawCircle(Color(0xFFFF80AB), w * 0.06f, Offset(w * 0.66f, h * 0.16f))
-                          drawCircle(Color(0xFFFF80AB), w * 0.06f, Offset(w * 0.78f, h * 0.16f))
-                          drawCircle(Color(0xFFF50057), w * 0.035f, Offset(w * 0.72f, h * 0.16f))
-                          val lookX = (vx / 2000f).coerceIn(-1f, 1f) * w * 0.035f
-                          val lookY = (vy / 2000f).coerceIn(-1f, 1f) * w * 0.035f
-                          listOf(0.36f, 0.64f).forEach { ex ->
-                              drawCircle(Color.White, if (scared) w * 0.13f else w * 0.11f, Offset(w * ex, h * 0.42f))
-                              if (scared) {
-                                  drawCircle(Color.Black, w * 0.025f, Offset(w * ex, h * 0.42f))
-                              } else if (!blink) {
-                                  drawCircle(Color.Black, w * 0.05f, Offset(w * ex + lookX, h * 0.42f + lookY))
-                              } else {
-                                  drawLine(
-                                      Color.Black,
-                                      Offset(w * ex - w * 0.08f, h * 0.42f),
-                                      Offset(w * ex + w * 0.08f, h * 0.42f),
-                                      strokeWidth = 3.dp.toPx(),
-                                  )
-                              }
+                          val pose = when {
+                              dragging -> 5
+                              moving -> 4
+                              walking -> if (running) 2 else 1
+                              sleeping -> 3
+                              else -> 0
                           }
-                          if (scared) {
-                              drawOval(Color.Black, Offset(w * 0.44f, h * 0.58f), Size(w * 0.12f, h * 0.16f))
-                              drawCircle(Color(0xFF4FC3F7), w * 0.04f, Offset(w * 0.86f, h * 0.3f))
-                          } else {
-                              drawArc(
-                                  Color.Black,
-                                  20f,
-                                  140f,
-                                  false,
-                                  Offset(w * 0.4f, h * 0.5f),
-                                  Size(w * 0.2f, h * 0.12f),
-                                  style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round),
-                              )
-                          }
+                          drawApple(pose, mood, if (dragging) shake * 12f else phase, blink)
                       }
                   } else {
                       Text(if (dragging) "\uD83D\uDE31" else kind, fontSize = 48.sp)
@@ -1599,7 +1630,7 @@ jobs:
           @Composable
           fun SearchScreen(
               apps: List<AppEntry>,
-              showIcons: Boolean,
+              store: Store,
               onLaunch: (AppEntry) -> Unit,
               onClose: () -> Unit,
           ) {
@@ -1647,7 +1678,7 @@ jobs:
                       verticalArrangement = Arrangement.spacedBy(14.dp),
                   ) {
                       results.take(30).forEach { app ->
-                          AppRow(app, showIcons, onClick = { onLaunch(app); onClose() })
+                          AppRow(app, store, onClick = { onLaunch(app); onClose() })
                       }
                       if (q.isNotEmpty() && results.isEmpty()) {
                           Text("No apps match", color = Color(0xFF9A9A9A))
@@ -1687,6 +1718,7 @@ jobs:
           @Composable
           fun CustomizeScreen(
               store: Store,
+              apps: List<AppEntry>,
               onDraw: () -> Unit,
               onWallpaper: (Uri, Int) -> Unit,
               onClose: () -> Unit,
@@ -1730,6 +1762,8 @@ jobs:
 
                   LetterStyleControls(store)
 
+                  IconStyleControls(store, apps)
+
                   Text("Little buddy", color = Color(0xFF9A9A9A))
                   Row(
                       Modifier.horizontalScroll(rememberScrollState()),
@@ -1737,7 +1771,7 @@ jobs:
                   ) {
                       buddies.forEach { b ->
                           val label = when (b) {
-                              "blob" -> "Blob"
+                              "blob" -> "Apple"
                               "off" -> "Off"
                               else -> b
                           }
@@ -2258,27 +2292,27 @@ jobs:
                   return bb.array()
               }
 
-              private fun defs(): Map<String, ShortArray> = mapOf(
-                  "tap" to tone(900f, 700f, 35, 0.5f),
-                  "tick" to tone(1600f, 1200f, 14, 0.5f),
-                  "pop" to tone(500f, 1000f, 70, 0.6f),
-                  "pin" to join(tone(700f, 700f, 70), tone(1000f, 1000f, 110)),
-                  "delete" to tone(600f, 250f, 120, 0.6f),
-                  "toggle_on" to join(tone(600f, 600f, 50), tone(900f, 900f, 80)),
-                  "toggle_off" to join(tone(900f, 900f, 50), tone(600f, 600f, 80)),
-                  "whoosh" to noise(260, 0.8f, true),
-                  "bounce" to tone(220f, 80f, 140, 0.8f),
-                  "hop" to tone(350f, 900f, 140, 0.6f),
-                  "scream" to tone(900f, 1300f, 420, 0.5f, tremolo = 28f),
-                  "dice" to join(click(), silence(40), click(), silence(55), click(), silence(35), click(), silence(70), click()),
-                  "win" to join(tone(523f, 523f, 100), tone(659f, 659f, 100), tone(784f, 784f, 100), tone(1047f, 1047f, 260)),
-                  "coin" to join(tone(1319f, 1319f, 70), tone(1760f, 1760f, 260)),
-                  "lose" to tone(500f, 180f, 380, 0.6f),
-                  "success" to join(tone(700f, 700f, 80), tone(1050f, 1050f, 200)),
-                  "error" to tone(180f, 180f, 200, 0.6f, square = true),
-                  "alert" to join(tone(880f, 880f, 160), silence(40), tone(880f, 880f, 160), silence(40), tone(1175f, 1175f, 320)),
-                  "chirp" to join(tone(1500f, 1500f, 45), silence(15), tone(1900f, 1900f, 45), silence(15), tone(2300f, 2300f, 70)),
-                  "bloop" to join(tone(300f, 700f, 120, 0.6f), silence(30), tone(400f, 900f, 100, 0.5f)),
+              private fun defs(): Map<String, () -> ShortArray> = mapOf(
+                  "tap" to { tone(900f, 700f, 35, 0.5f) },
+                  "tick" to { tone(1600f, 1200f, 14, 0.5f) },
+                  "pop" to { tone(500f, 1000f, 70, 0.6f) },
+                  "pin" to { join(tone(700f, 700f, 70), tone(1000f, 1000f, 110)) },
+                  "delete" to { tone(600f, 250f, 120, 0.6f) },
+                  "toggle_on" to { join(tone(600f, 600f, 50), tone(900f, 900f, 80)) },
+                  "toggle_off" to { join(tone(900f, 900f, 50), tone(600f, 600f, 80)) },
+                  "whoosh" to { noise(260, 0.8f, true) },
+                  "bounce" to { tone(220f, 80f, 140, 0.8f) },
+                  "hop" to { tone(350f, 900f, 140, 0.6f) },
+                  "scream" to { tone(900f, 1300f, 420, 0.5f, tremolo = 28f) },
+                  "dice" to { join(click(), silence(40), click(), silence(55), click(), silence(35), click(), silence(70), click()) },
+                  "win" to { join(tone(523f, 523f, 100), tone(659f, 659f, 100), tone(784f, 784f, 100), tone(1047f, 1047f, 260)) },
+                  "coin" to { join(tone(1319f, 1319f, 70), tone(1760f, 1760f, 260)) },
+                  "lose" to { tone(500f, 180f, 380, 0.6f) },
+                  "success" to { join(tone(700f, 700f, 80), tone(1050f, 1050f, 200)) },
+                  "error" to { tone(180f, 180f, 200, 0.6f, square = true) },
+                  "alert" to { join(tone(880f, 880f, 160), silence(40), tone(880f, 880f, 160), silence(40), tone(1175f, 1175f, 320)) },
+                  "chirp" to { join(tone(1500f, 1500f, 45), silence(15), tone(1900f, 1900f, 45), silence(15), tone(2300f, 2300f, 70)) },
+                  "bloop" to { join(tone(300f, 700f, 120, 0.6f), silence(30), tone(400f, 900f, 100, 0.5f)) },
               )
 
               fun init(ctx: Context) {
@@ -2293,9 +2327,9 @@ jobs:
                   Thread {
                       try {
                           dir.mkdirs()
-                          defs().forEach { (name, pcm) ->
-                              val f = File(dir, "$name.wav")
-                              f.writeBytes(wav(pcm))
+                          defs().forEach { (name, gen) ->
+                              val f = File(dir, "$name-v2.wav")
+                              if (!f.exists()) f.writeBytes(wav(gen()))
                               ids[name] = sp.load(f.absolutePath, 1)
                           }
                       } catch (e: Exception) {
@@ -2435,39 +2469,6 @@ jobs:
           }
 
           // ---------------------------------------------------------------- extras: dice, wheels, widgets
-
-          @Composable
-          fun ExtrasScreen(store: Store, widgets: WidgetApi, onClose: () -> Unit) {
-              var tab by remember { mutableStateOf(0) }
-              Column(
-                  Modifier
-                      .fillMaxSize()
-                      .background(Color(0xFF101010))
-                      .systemBarsPadding()
-                      .imePadding()
-                      .verticalScroll(rememberScrollState())
-                      .padding(20.dp),
-                  verticalArrangement = Arrangement.spacedBy(16.dp),
-              ) {
-                  Row(verticalAlignment = Alignment.CenterVertically) {
-                      Text("Extras", fontSize = 24.sp, color = Color.White, modifier = Modifier.weight(1f))
-                      STextButton(onClick = onClose) { Text("Done") }
-                  }
-                  Row(
-                      Modifier.horizontalScroll(rememberScrollState()),
-                      horizontalArrangement = Arrangement.spacedBy(8.dp),
-                  ) {
-                      Pill("\uD83C\uDFB2 Dice", tab == 0) { tab = 0 }
-                      Pill("\uD83C\uDFA1 Wheels", tab == 1) { tab = 1 }
-                      Pill("\uD83E\uDDE9 Widgets", tab == 2) { tab = 2 }
-                  }
-                  when (tab) {
-                      0 -> DiceTab()
-                      1 -> WheelsTab(store)
-                      else -> WidgetsTab(store, widgets)
-                  }
-              }
-          }
 
           @Composable
           fun WidgetsTab(store: Store, api: WidgetApi) {
@@ -2762,460 +2763,674 @@ jobs:
               }
           }
 
-          // ---------------------------------------------------------------- nano bots
+          // ---------------------------------------------------------------- themed app icons
 
-          class BotSeed(
-              val corner: Int,
-              val u: Float,
-              val amp: Float,
-              val speed: Float,
-              val phase: Float,
-              val lane: Float,
-              val size: Float,
+          class IconPreset(val name: String, val style: String, val color: Int, val shape: String)
+
+          val iconPresets = listOf(
+              IconPreset("Original", "original", 0, "none"),
+              IconPreset("Bubbles", "original", 0, "circle"),
+              IconPreset("Mono White", "silhouette", Color.White.toArgb(), "none"),
+              IconPreset("Neon", "silhouette", Color(0xFF40E0FF).toArgb(), "circle"),
+              IconPreset("Sunset", "tinted", Color(0xFFFFA45C).toArgb(), "squircle"),
+              IconPreset("Mint", "tinted", Color(0xFF7CFFB2).toArgb(), "squircle"),
+              IconPreset("Candy", "tinted", Color(0xFFFF77C8).toArgb(), "circle"),
+              IconPreset("Gold", "silhouette", Color(0xFFFFD700).toArgb(), "square"),
+              IconPreset("Ice", "tinted", Color(0xFFB8F1FF).toArgb(), "squircle"),
+              IconPreset("Grape", "tinted", Color(0xFFC792EA).toArgb(), "circle"),
           )
 
-          class BotMotion(val seed: BotSeed) {
-              var mode = 0
-              var x = 0f
-              var y = 0f
-              var vx = 0f
-              var vy = 0f
-              var fly = 0f
-              var gx = 0f
-              var gy = 0f
-          }
-
-          class SwarmState(seeds: List<BotSeed>) {
-              val bots = seeds.map { BotMotion(it) }
-              var w = 1f
-              var h = 1f
-              var density = 1f
-              private var lastBounce = 0L
-
-              fun home(b: BotSeed, t: Float, k: Float): Offset {
-                  val p = 2f * (w + h)
-                  val c = when (b.corner) {
-                      0 -> 0f
-                      1 -> w
-                      2 -> w + h
-                      3 -> 2f * w + h
-                      else -> b.u * p
-                  }
-                  var s = c + b.amp * density * sin(t * b.speed * k + b.phase)
-                  s = ((s % p) + p) % p
-                  val lane = b.lane * density
-                  return when {
-                      s < w -> Offset(s, lane)
-                      s < w + h -> Offset(w - lane, s - w)
-                      s < 2f * w + h -> Offset(w - (s - w - h), h - lane)
-                      else -> Offset(lane, h - (s - 2f * w - h))
-                  }
-              }
-
-              fun active(): Boolean = bots.any { it.mode != 0 }
-
-              fun grab(p: Offset, t: Float, k: Float): Boolean {
-                  var any = false
-                  val r = 56f * density
-                  bots.forEach { m ->
-                      val hp = if (m.mode == 0) home(m.seed, t, k) else Offset(m.x, m.y)
-                      if ((hp - p).getDistance() < r) {
-                          m.mode = 1
-                          m.x = hp.x
-                          m.y = hp.y
-                          m.gx = hp.x - p.x
-                          m.gy = hp.y - p.y
-                          m.vx = 0f
-                          m.vy = 0f
-                          any = true
-                      }
-                  }
-                  return any
-              }
-
-              fun dragTo(p: Offset) {
-                  bots.forEach {
-                      if (it.mode == 1) {
-                          it.x = p.x + it.gx
-                          it.y = p.y + it.gy
-                      }
-                  }
-              }
-
-              fun release(v: Offset) {
-                  bots.forEach {
-                      if (it.mode == 1) {
-                          it.mode = 2
-                          it.fly = 0f
-                          it.vx = v.x * (0.8f + Random.nextFloat() * 0.4f) + (Random.nextFloat() - 0.5f) * 250f
-                          it.vy = v.y * (0.8f + Random.nextFloat() * 0.4f) + (Random.nextFloat() - 0.5f) * 250f
-                      }
-                  }
-              }
-
-              fun drop() {
-                  bots.forEach { if (it.mode == 1) it.mode = 3 }
-              }
-
-              fun step(dt: Float, t: Float, k: Float) {
-                  var bounced = false
-                  bots.forEach { m ->
-                      when (m.mode) {
-                          2 -> {
-                              m.x += m.vx * dt
-                              m.y += m.vy * dt
-                              m.fly += dt
-                              if (m.x < 0f) {
-                                  m.x = 0f
-                                  m.vx = abs(m.vx) * 0.85f
-                                  bounced = true
-                              } else if (m.x > w) {
-                                  m.x = w
-                                  m.vx = -abs(m.vx) * 0.85f
-                                  bounced = true
-                              }
-                              if (m.y < 0f) {
-                                  m.y = 0f
-                                  m.vy = abs(m.vy) * 0.85f
-                                  bounced = true
-                              } else if (m.y > h) {
-                                  m.y = h
-                                  m.vy = -abs(m.vy) * 0.85f
-                                  bounced = true
-                              }
-                              val f = exp(-0.6f * dt)
-                              m.vx *= f
-                              m.vy *= f
-                              if (m.fly > 2.5f || abs(m.vx) + abs(m.vy) < 40f) m.mode = 3
-                          }
-                          3 -> {
-                              val target = home(m.seed, t, k)
-                              m.vx += ((target.x - m.x) * 30f - m.vx * 8f) * dt
-                              m.vy += ((target.y - m.y) * 30f - m.vy * 8f) * dt
-                              m.x += m.vx * dt
-                              m.y += m.vy * dt
-                              val d = (Offset(target.x, target.y) - Offset(m.x, m.y)).getDistance()
-                              if (d < 6f * density && abs(m.vx) + abs(m.vy) < 60f) m.mode = 0
-                          }
-                      }
-                  }
-                  if (bounced) {
-                      val now = System.currentTimeMillis()
-                      if (now - lastBounce > 140L) {
-                          lastBounce = now
-                          Sfx.play("bounce", 1.6f, 0.5f)
-                      }
-                  }
-              }
-          }
-
-          private fun Modifier.botGestures(
-              swarm: SwarmState,
-              originX: () -> Float,
-              originY: () -> Float,
-              time: () -> Float,
-              speedK: () -> Float,
-              onTap: () -> Unit,
-          ): Modifier = pointerInput(Unit) {
-              awaitEachGesture {
-                  val down = awaitFirstDown()
-                  val start = Offset(originX() + down.position.x, originY() + down.position.y)
-                  val near = swarm.grab(start, time(), speedK())
-                  if (near) Sfx.play("chirp")
-                  var moved = false
-                  val tracker = VelocityTracker()
-                  tracker.addPosition(down.uptimeMillis, start)
-                  do {
-                      val event = awaitPointerEvent()
-                      val c = event.changes.firstOrNull() ?: break
-                      val p = Offset(originX() + c.position.x, originY() + c.position.y)
-                      if ((p - start).getDistance() > 12f) moved = true
-                      if (near && moved) {
-                          swarm.dragTo(p)
-                          tracker.addPosition(c.uptimeMillis, p)
-                          c.consume()
-                      }
-                  } while (event.changes.any { it.pressed })
-                  if (near && moved) {
-                      val v = tracker.calculateVelocity()
-                      swarm.release(Offset(v.x, v.y))
-                      Sfx.play("whoosh", 1.2f)
-                  } else {
-                      swarm.drop()
-                      onTap()
-                  }
-              }
-          }
-
           @Composable
-          fun BotSwarm(alert: Boolean, onTap: () -> Unit) {
-              val density = LocalDensity.current.density
-              var t by remember { mutableFloatStateOf(0f) }
-              val start = remember { System.nanoTime() }
-              val alertNow by rememberUpdatedState(alert)
-              var dims by remember { mutableStateOf(IntSize.Zero) }
-              val swarm = remember {
-                  val r = Random(7)
-                  SwarmState(
-                      List(72) { i ->
-                          BotSeed(
-                              corner = if (i % 3 == 0) (i / 3) % 4 else -1,
-                              u = r.nextFloat(),
-                              amp = 14f + r.nextFloat() * 50f,
-                              speed = 0.4f + r.nextFloat() * 1.2f,
-                              phase = r.nextFloat() * 6.28f,
-                              lane = 3f + r.nextFloat() * 16f,
-                              size = 2.2f + r.nextFloat() * 1.8f,
+          fun AppIcon(app: AppEntry, store: Store) {
+              val icon = app.icon ?: return
+              val tint = if (store.iconColor != 0) Color(store.iconColor) else Color.White
+              val style = store.iconStyle
+              val filter = remember(style, tint) {
+                  when (style) {
+                      "silhouette" -> ColorFilter.tint(tint, BlendMode.SrcIn)
+                      "tinted" -> ColorFilter.colorMatrix(
+                          ColorMatrix(
+                              floatArrayOf(
+                                  tint.red * 0.299f, tint.red * 0.587f, tint.red * 0.114f, 0f, 0f,
+                                  tint.green * 0.299f, tint.green * 0.587f, tint.green * 0.114f, 0f, 0f,
+                                  tint.blue * 0.299f, tint.blue * 0.587f, tint.blue * 0.114f, 0f, 0f,
+                                  0f, 0f, 0f, 1f, 0f,
+                              )
                           )
-                      }
-                  )
-              }
-              swarm.density = density
-              swarm.w = dims.width.toFloat().coerceAtLeast(1f)
-              swarm.h = dims.height.toFloat().coerceAtLeast(1f)
-              val edge = 24.dp
-              val edgePx = with(LocalDensity.current) { edge.toPx() }
-
-              LaunchedEffect(Unit) {
-                  var last = System.nanoTime()
-                  while (true) {
-                      val now = System.nanoTime()
-                      val dt = ((now - last) / 1_000_000_000f).coerceAtMost(0.05f)
-                      last = now
-                      t = (now - start) / 1_000_000_000f
-                      if (swarm.active()) {
-                          swarm.step(dt, t, if (alertNow) 3f else 1f)
-                          withFrameNanos { }
-                      } else {
-                          delay(66)
-                      }
+                      )
+                      else -> null
                   }
               }
+              val shape: Shape = when (store.iconShape) {
+                  "circle" -> CircleShape
+                  "squircle" -> RoundedCornerShape(30)
+                  "square" -> RoundedCornerShape(8.dp)
+                  else -> RoundedCornerShape(0.dp)
+              }
+              val plate = store.iconShape != "none"
+              Image(
+                  bitmap = icon,
+                  contentDescription = null,
+                  colorFilter = filter,
+                  modifier = Modifier
+                      .size(store.iconSize.dp)
+                      .clip(shape)
+                      .then(if (plate) Modifier.background(Color(0x33FFFFFF)) else Modifier)
+                      .padding(if (plate) (store.iconSize / 8).dp else 0.dp),
+              )
+          }
 
-              Box(
-                  Modifier
-                      .fillMaxSize()
-                      .onSizeChanged { dims = it }
+          @OptIn(ExperimentalFoundationApi::class)
+          @Composable
+          fun AppRow(app: AppEntry, store: Store, onClick: () -> Unit, onLongClick: (() -> Unit)? = null) {
+              Row(
+                  Modifier.combinedClickable(onClick = onClick, onLongClick = onLongClick),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(12.dp),
               ) {
-                  Canvas(Modifier.fillMaxSize()) {
-                      val k = if (alert) 3f else 1f
-                      val body = if (alert) Color(0xFFFF5252) else Color(0xFF40E0FF)
-                      swarm.bots.forEach { m ->
-                          val pos = if (m.mode == 0) swarm.home(m.seed, t, k) else Offset(m.x, m.y)
-                          val r = m.seed.size.dp.toPx()
-                          drawCircle(body.copy(alpha = 0.25f), r * 2.6f, pos)
-                          drawCircle(body, r, pos)
-                          drawCircle(Color.White, r * 0.35f, pos)
-                          val leg = r * 1.6f * sin(t * 12f + m.seed.phase)
-                          drawLine(
-                              body,
-                              Offset(pos.x - r, pos.y),
-                              Offset(pos.x - r * 1.9f, pos.y + leg),
-                              strokeWidth = 1.5.dp.toPx(),
-                          )
-                          drawLine(
-                              body,
-                              Offset(pos.x + r, pos.y),
-                              Offset(pos.x + r * 1.9f, pos.y - leg),
-                              strokeWidth = 1.5.dp.toPx(),
-                          )
-                      }
-                  }
-                  Box(
-                      Modifier
-                          .align(Alignment.TopCenter)
-                          .fillMaxWidth()
-                          .height(edge)
-                          .botGestures(swarm, { 0f }, { 0f }, { t }, { if (alertNow) 3f else 1f }, onTap)
-                  )
-                  Box(
-                      Modifier
-                          .align(Alignment.BottomCenter)
-                          .fillMaxWidth()
-                          .height(edge)
-                          .botGestures(swarm, { 0f }, { swarm.h - edgePx }, { t }, { if (alertNow) 3f else 1f }, onTap)
-                  )
-                  Box(
-                      Modifier
-                          .align(Alignment.CenterStart)
-                          .fillMaxHeight()
-                          .width(edge)
-                          .botGestures(swarm, { 0f }, { 0f }, { t }, { if (alertNow) 3f else 1f }, onTap)
-                  )
-                  Box(
-                      Modifier
-                          .align(Alignment.CenterEnd)
-                          .fillMaxHeight()
-                          .width(edge)
-                          .botGestures(swarm, { swarm.w - edgePx }, { 0f }, { t }, { if (alertNow) 3f else 1f }, onTap)
-                  )
-              }
-          }
-
-          fun botSystemPrompt(store: Store): String {
-              val mins = if (store.lastDrink == 0L) "unknown" else store.minutesSinceDrink().toString()
-              return "You are a tiny swarm of friendly nanobots living on the edges of the user's phone screen. " +
-                  "Talk like a playful, caring little robot crew. Keep every reply to one to three short sentences, " +
-                  "plain text only, no markdown and no lists. You care about the user staying hydrated and remind them " +
-                  "to drink water about once an hour. Minutes since the user last drank water: $mins."
-          }
-
-          fun offlineReply(t: String, store: Store): String {
-              val s = t.lowercase()
-              return when {
-                  s.contains("water") || s.contains("drink") || s.contains("thirst") ->
-                      if (store.lastDrink == 0L) {
-                          "Bzzt! I have not seen you drink yet. Tap I drank water when you do!"
-                      } else {
-                          "You last drank ${store.minutesSinceDrink()} minutes ago. I remind you at 60!"
-                      }
-                  s.startsWith("hi") || s.contains("hello") || s.contains("hey") ->
-                      "Beep boop! Hello from the edges of your screen."
-                  s.contains("joke") ->
-                      "Why did the robot cross the road? Its battery was low on the other side. Bzzt!"
-                  s.contains("time") ->
-                      "It is " + LocalTime.now().format(DateTimeFormatter.ofPattern("h:mm a")) + "."
-                  else -> listOf(
-                      "Bzzt! Add an AI key in my settings and I will get way smarter.",
-                      "Beep boop. I only know simple things without an AI key.",
-                  ).random()
+                  if (store.showIcons) AppIcon(app, store)
+                  Text(app.label, color = Color.White, fontSize = 28.sp, maxLines = 1)
               }
           }
 
           @Composable
-          fun BotsScreen(store: Store, bots: BotApi, onClose: () -> Unit) {
-              var input by remember { mutableStateOf("") }
-              var thinking by remember { mutableStateOf(false) }
-              var note by remember { mutableStateOf("") }
-              val scroll = rememberScrollState()
+          fun IconStyleControls(store: Store, apps: List<AppEntry>) {
+              var hue by remember { mutableStateOf(0f) }
+              val swatches = listOf(
+                  Color.White,
+                  Color(0xFFFFC857),
+                  Color(0xFFFF8A65),
+                  Color(0xFFFF77C8),
+                  Color(0xFFC792EA),
+                  Color(0xFF40E0FF),
+                  Color(0xFF7CFFB2),
+                  Color(0xFFB9F6CA),
+              )
 
-              fun send(text: String) {
-                  val t = text.trim()
-                  if (t.isEmpty() || thinking) return
-                  input = ""
-                  Sfx.play("pop")
-                  store.addChat("user", t)
-                  thinking = true
-                  val onReply: (String) -> Unit = { r ->
-                      thinking = false
-                      store.addChat("assistant", r)
-                      Sfx.play("chirp")
-                      if (store.botVoice) bots.speak(r)
+              Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                  Text("App icons", color = Color(0xFF9A9A9A))
+                  Row(
+                      Modifier.horizontalScroll(rememberScrollState()),
+                      horizontalArrangement = Arrangement.spacedBy(12.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                      apps.take(6).forEach { AppIcon(it, store) }
                   }
-                  if (store.apiKey.isBlank()) {
-                      onReply(offlineReply(t, store))
+                  Text("Icon themes", color = Color(0xFF9A9A9A), fontSize = 13.sp)
+                  Row(
+                      Modifier.horizontalScroll(rememberScrollState()),
+                      horizontalArrangement = Arrangement.spacedBy(8.dp),
+                  ) {
+                      iconPresets.forEach { pr ->
+                          val on = store.iconStyle == pr.style && store.iconColor == pr.color && store.iconShape == pr.shape
+                          Pill(pr.name, on) { store.applyIconPreset(pr) }
+                      }
+                  }
+                  Text("Icon size: ${store.iconSize}", color = Color(0xFF9A9A9A), fontSize = 13.sp)
+                  Slider(
+                      value = store.iconSize.toFloat(),
+                      onValueChange = { store.iconSize = it.roundToInt() },
+                      onValueChangeFinished = { store.saveIcons() },
+                      valueRange = 24f..64f,
+                  )
+                  Choice(
+                      "Icon style",
+                      listOf("original" to "Original", "tinted" to "Tinted", "silhouette" to "Silhouette"),
+                      store.iconStyle,
+                  ) {
+                      store.iconStyle = it
+                      store.saveIcons()
+                  }
+                  Choice(
+                      "Icon shape",
+                      listOf("none" to "None", "circle" to "Circle", "squircle" to "Squircle", "square" to "Square"),
+                      store.iconShape,
+                  ) {
+                      store.iconShape = it
+                      store.saveIcons()
+                  }
+                  Text("Icon color (used by Tinted and Silhouette)", color = Color(0xFF9A9A9A), fontSize = 13.sp)
+                  Row(
+                      Modifier.horizontalScroll(rememberScrollState()),
+                      horizontalArrangement = Arrangement.spacedBy(10.dp),
+                      verticalAlignment = Alignment.CenterVertically,
+                  ) {
+                      swatches.forEach { c ->
+                          Box(
+                              Modifier
+                                  .size(if (store.iconColor == c.toArgb()) 38.dp else 30.dp)
+                                  .clip(CircleShape)
+                                  .background(c)
+                                  .clickable {
+                                      Sfx.play("tap")
+                                      store.iconColor = c.toArgb()
+                                      store.saveIcons()
+                                  }
+                          )
+                      }
+                  }
+                  Slider(
+                      value = hue,
+                      onValueChange = {
+                          hue = it
+                          store.iconColor = Color.hsv(it, 0.85f, 1f).toArgb()
+                      },
+                      onValueChangeFinished = { store.saveIcons() },
+                      valueRange = 0f..360f,
+                  )
+              }
+          }
+
+          // ---------------------------------------------------------------- side letter strip (isolated so dragging never recomposes the home screen)
+
+          @Composable
+          fun LetterStrip(store: Store, active: Char?, onActive: (Char?) -> Unit, modifier: Modifier = Modifier) {
+              val letters = remember { ('A'..'Z').toList() }
+              var touching by remember { mutableStateOf(false) }
+              val touchY = remember { mutableFloatStateOf(0f) }
+              val stripH = remember { mutableFloatStateOf(1f) }
+              val reveal = animateFloatAsState(if (touching) 1f else 0f, label = "reveal")
+              val base = if (store.letterColor != 0) Color(store.letterColor) else Color(0xFF8A8A8A)
+              val family = familyFor(store.letterFamily) ?: FontFamily.Default
+              val weight = weightFor(store.letterWeight) ?: FontWeight.Normal
+
+              fun letterAt(y: Float, h: Int): Char =
+                  letters[(y / h * letters.size).toInt().coerceIn(0, letters.lastIndex)]
+
+              Column(
+                  modifier
+                      .fillMaxHeight(0.7f)
+                      .width(40.dp)
+                      .onSizeChanged { stripH.floatValue = it.height.toFloat() }
+                      .pointerInput(Unit) {
+                          awaitEachGesture {
+                              val down = awaitFirstDown()
+                              touching = true
+                              touchY.floatValue = down.position.y
+                              onActive(letterAt(down.position.y, size.height))
+                              do {
+                                  val event = awaitPointerEvent()
+                                  val change = event.changes.firstOrNull() ?: break
+                                  touchY.floatValue = change.position.y
+                                  onActive(letterAt(change.position.y, size.height))
+                                  change.consume()
+                              } while (event.changes.any { it.pressed })
+                              touching = false
+                          }
+                      },
+              ) {
+                  letters.forEachIndexed { i, c ->
+                      Box(
+                          Modifier
+                              .weight(1f)
+                              .fillMaxWidth()
+                              .graphicsLayer {
+                                  val pos = touchY.floatValue / stripH.floatValue * letters.size - 0.5f
+                                  val d = i - pos
+                                  val f = exp(-(d * d) / 5f) * reveal.value
+                                  translationX = -f * 52.dp.toPx()
+                                  scaleX = 1f + f * 0.9f
+                                  scaleY = 1f + f * 0.9f
+                              },
+                          contentAlignment = Alignment.Center,
+                      ) {
+                          Text(
+                              c.toString(),
+                              fontSize = store.letterSize.sp,
+                              fontFamily = family,
+                              fontWeight = weight,
+                              color = if (c == active) Color.White else base,
+                          )
+                      }
+                  }
+              }
+          }
+
+          // ---------------------------------------------------------------- extras
+
+          @Composable
+          fun FavoritesTab(store: Store, apps: List<AppEntry>, onLaunch: (AppEntry) -> Unit) {
+              var picking by remember { mutableStateOf(false) }
+              var query by remember { mutableStateOf("") }
+
+              Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                  if (picking) {
+                      Row(verticalAlignment = Alignment.CenterVertically) {
+                          Text("Pick an app", color = Color.White, fontSize = 18.sp, modifier = Modifier.weight(1f))
+                          STextButton(onClick = { picking = false }) { Text("Back") }
+                      }
+                      OutlinedTextField(
+                          value = query,
+                          onValueChange = { query = it },
+                          singleLine = true,
+                          placeholder = { Text("Search apps") },
+                          modifier = Modifier.fillMaxWidth(),
+                      )
+                      val q = query.trim()
+                      val list = apps.filter { it.pkg !in store.top5 && it.label.contains(q, ignoreCase = true) }
+                      list.take(40).forEach { app ->
+                          AppRow(app, store, onClick = {
+                              store.addTop5(app.pkg)
+                              picking = false
+                              query = ""
+                          })
+                      }
+                      if (list.size > 40) {
+                          Text("Type in the box to narrow the list.", color = Color(0xFF9A9A9A), fontSize = 13.sp)
+                      }
                   } else {
-                      bots.chat(store.chat.toList(), botSystemPrompt(store), onReply)
+                      Text(
+                          "Your favorites: ${store.top5.size} of 5",
+                          color = Color(0xFF9A9A9A),
+                          fontSize = 13.sp,
+                      )
+                      store.top5.toList().forEach { pkg ->
+                          val app = apps.firstOrNull { it.pkg == pkg }
+                          if (app != null) {
+                              Row(verticalAlignment = Alignment.CenterVertically) {
+                                  Box(Modifier.weight(1f)) {
+                                      AppRow(app, store, onClick = { onLaunch(app) })
+                                  }
+                                  STextButton(onClick = { store.removeTop5(pkg) }) { Text("\u2715") }
+                              }
+                          }
+                      }
+                      if (store.top5.size < 5) {
+                          SButton(onClick = { picking = true }) { Text("Add app") }
+                      } else {
+                          Text("The list is full. Remove one to add another.", color = Color(0xFF9A9A9A), fontSize = 13.sp)
+                      }
                   }
               }
+          }
 
-              val voice = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
-                  val said = res.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
-                  if (res.resultCode == Activity.RESULT_OK && said != null) send(said)
-              }
-
-              LaunchedEffect(store.chat.size, thinking) { scroll.animateScrollTo(scroll.maxValue) }
-
+          @Composable
+          fun ExtrasScreen(
+              store: Store,
+              widgets: WidgetApi,
+              apps: List<AppEntry>,
+              onLaunch: (AppEntry) -> Unit,
+              onClose: () -> Unit,
+          ) {
+              var tab by remember { mutableStateOf(0) }
               Column(
                   Modifier
                       .fillMaxSize()
                       .background(Color(0xFF101010))
                       .systemBarsPadding()
                       .imePadding()
+                      .verticalScroll(rememberScrollState())
                       .padding(20.dp),
-                  verticalArrangement = Arrangement.spacedBy(12.dp),
+                  verticalArrangement = Arrangement.spacedBy(16.dp),
               ) {
                   Row(verticalAlignment = Alignment.CenterVertically) {
-                      Text("\uD83E\uDD16 Nano bots", fontSize = 24.sp, color = Color.White, modifier = Modifier.weight(1f))
+                      Text("Extras", fontSize = 24.sp, color = Color.White, modifier = Modifier.weight(1f))
                       STextButton(onClick = onClose) { Text("Done") }
                   }
                   Row(
                       Modifier.horizontalScroll(rememberScrollState()),
                       horizontalArrangement = Arrangement.spacedBy(8.dp),
                   ) {
-                      Pill(if (store.botsOn) "Bots: on" else "Bots: off", store.botsOn) { store.toggleBots() }
-                      Pill(if (store.botVoice) "Voice: on" else "Voice: off", store.botVoice) { store.toggleVoice() }
-                      Pill("\uD83D\uDCA7 I drank water", false) { store.drank() }
+                      Pill("\u2B50 Favorites", tab == 0) { tab = 0 }
+                      Pill("\uD83C\uDF99 Voice", tab == 1) { tab = 1 }
+                      Pill("\uD83C\uDFB2 Dice", tab == 2) { tab = 2 }
+                      Pill("\uD83C\uDFA1 Wheels", tab == 3) { tab = 3 }
+                      Pill("\uD83E\uDDE9 Widgets", tab == 4) { tab = 4 }
                   }
+                  when (tab) {
+                      0 -> FavoritesTab(store, apps, onLaunch)
+                      1 -> VoiceTab()
+                      2 -> DiceTab()
+                      3 -> WheelsTab(store)
+                      else -> WidgetsTab(store, widgets)
+                  }
+              }
+          }
+
+          // ---------------------------------------------------------------- voice changer
+
+          object VoiceFx {
+              const val RATE = 44100
+              private const val TWO_PI = 6.2831855f
+
+              val effects = listOf(
+                  "Original", "Alien", "Robot", "Chicken", "Monster", "Girl",
+                  "Man", "Cat", "Chipmunk", "Deep", "Echo", "Radio",
+              )
+
+              private fun tap(x: FloatArray, i: Int, d: Float): Float {
+                  val pos = i - d
+                  if (pos < 0f) return 0f
+                  val i0 = pos.toInt()
+                  if (i0 >= x.size) return 0f
+                  val frac = pos - i0
+                  val a = x[i0]
+                  val b = if (i0 + 1 < x.size) x[i0 + 1] else a
+                  return a + (b - a) * frac
+              }
+
+              // pitch shift that keeps the length: two crossfading read heads on a moving delay line
+              private fun shift(x: FloatArray, ratio: (Int) -> Float): FloatArray {
+                  val win = (RATE * 0.05f).toInt()
+                  val out = FloatArray(x.size)
+                  var phase = 0f
+                  val pi = Math.PI.toFloat()
+                  for (i in x.indices) {
+                      phase += (1f - ratio(i)) / win
+                      if (phase >= 1f) phase -= 1f
+                      if (phase < 0f) phase += 1f
+                      val pb = (phase + 0.5f) % 1f
+                      val ga = sin(pi * phase)
+                      val gb = sin(pi * pb)
+                      out[i] = tap(x, i, phase * win) * ga * ga + tap(x, i, pb * win) * gb * gb
+                  }
+                  return out
+              }
+
+              private fun echo(x: FloatArray, sec: Float, gain: Float): FloatArray {
+                  val d = (sec * RATE).toInt().coerceAtLeast(1)
+                  val out = FloatArray(x.size + d * 4)
+                  for (i in out.indices) {
+                      val dry = if (i < x.size) x[i] else 0f
+                      out[i] = dry + (if (i >= d) gain * out[i - d] else 0f)
+                  }
+                  return out
+              }
+
+              private fun lowpass(x: FloatArray, fc: Float): FloatArray {
+                  val a = (TWO_PI * fc) / (TWO_PI * fc + RATE)
+                  val out = FloatArray(x.size)
+                  var y = 0f
+                  for (i in x.indices) {
+                      y += a * (x[i] - y)
+                      out[i] = y
+                  }
+                  return out
+              }
+
+              private fun ring(x: FloatArray, hz: Float, mix: Float): FloatArray =
+                  FloatArray(x.size) { i -> x[i] * (1f - mix) + x[i] * sin(TWO_PI * hz * i / RATE) * mix }
+
+              private fun toShort(x: FloatArray): ShortArray {
+                  var peak = 0.0001f
+                  for (v in x) peak = maxOf(peak, abs(v))
+                  val g = minOf(0.9f / peak, 4f)
+                  return ShortArray(x.size) { (x[it] * g * 32767f).toInt().coerceIn(-32768, 32767).toShort() }
+              }
+
+              fun apply(name: String, pcm: ShortArray): ShortArray {
+                  val x = FloatArray(pcm.size) { pcm[it] / 32768f }
+                  val y: FloatArray = when (name) {
+                      "Alien" -> {
+                          val s = shift(x) { i -> 1.5f * (1f + 0.08f * sin(TWO_PI * 6f * i / RATE)) }
+                          ring(s, 300f, 0.4f)
+                      }
+                      "Robot" -> {
+                          val r = ring(x, 60f, 0.95f)
+                          val q = FloatArray(r.size) { Math.round(r[it] * 24f) / 24f }
+                          echo(q, 0.012f, 0.5f)
+                      }
+                      "Chicken" -> {
+                          val s = shift(x) { i -> 1.8f * (1f + 0.12f * sin(TWO_PI * 14f * i / RATE)) }
+                          FloatArray(s.size) { i -> s[i] * (if (sin(TWO_PI * 7f * i / RATE) > 0f) 1f else 0.25f) }
+                      }
+                      "Monster" -> {
+                          val s = shift(x) { 0.6f }
+                          val d = FloatArray(s.size) { tanh(s[it] * 4f) }
+                          echo(d, 0.09f, 0.35f)
+                      }
+                      "Girl" -> shift(x) { 1.35f }
+                      "Man" -> shift(x) { 0.78f }
+                      "Cat" -> shift(x) { i ->
+                          1.5f + 0.5f * sin(Math.PI.toFloat() * ((i.toFloat() / RATE) % 0.8f) / 0.8f)
+                      }
+                      "Chipmunk" -> shift(x) { 1.9f }
+                      "Deep" -> shift(x) { 0.6f }
+                      "Echo" -> echo(echo(x, 0.22f, 0.45f), 0.37f, 0.3f)
+                      "Radio" -> {
+                          val low = lowpass(x, 400f)
+                          val high = FloatArray(x.size) { x[it] - low[it] }
+                          val band = lowpass(high, 3000f)
+                          FloatArray(band.size) { tanh(band[it] * 3f) }
+                      }
+                      else -> x
+                  }
+                  return toShort(y)
+              }
+
+              fun wav(pcm: ShortArray): ByteArray {
+                  val dataLen = pcm.size * 2
+                  val bb = ByteBuffer.allocate(44 + dataLen).order(ByteOrder.LITTLE_ENDIAN)
+                  bb.put("RIFF".toByteArray())
+                  bb.putInt(36 + dataLen)
+                  bb.put("WAVE".toByteArray())
+                  bb.put("fmt ".toByteArray())
+                  bb.putInt(16)
+                  bb.putShort(1.toShort())
+                  bb.putShort(1.toShort())
+                  bb.putInt(RATE)
+                  bb.putInt(RATE * 2)
+                  bb.putShort(2.toShort())
+                  bb.putShort(16.toShort())
+                  bb.put("data".toByteArray())
+                  bb.putInt(dataLen)
+                  pcm.forEach { bb.putShort(it) }
+                  return bb.array()
+              }
+          }
+
+          class VoicePlayer {
+              private var track: AudioTrack? = null
+
+              fun play(pcm: ShortArray) {
+                  stop()
+                  try {
+                      val t = AudioTrack.Builder()
+                          .setAudioAttributes(
+                              AudioAttributes.Builder()
+                                  .setUsage(AudioAttributes.USAGE_MEDIA)
+                                  .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                  .build()
+                          )
+                          .setAudioFormat(
+                              AudioFormat.Builder()
+                                  .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                                  .setSampleRate(VoiceFx.RATE)
+                                  .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                                  .build()
+                          )
+                          .setBufferSizeInBytes(pcm.size * 2)
+                          .setTransferMode(AudioTrack.MODE_STATIC)
+                          .build()
+                      t.write(pcm, 0, pcm.size)
+                      t.play()
+                      track = t
+                  } catch (e: Exception) {
+                      track = null
+                  }
+              }
+
+              fun stop() {
+                  track?.let {
+                      try {
+                          it.stop()
+                      } catch (e: Exception) {
+                          // already stopped
+                      }
+                      it.release()
+                  }
+                  track = null
+              }
+          }
+
+          fun shareVoice(ctx: Context, pcm: ShortArray) {
+              try {
+                  val dir = File(ctx.cacheDir, "audio").apply { mkdirs() }
+                  val f = File(dir, "voice.wav")
+                  f.writeBytes(VoiceFx.wav(pcm))
+                  val uri = FileProvider.getUriForFile(ctx, ctx.packageName + ".fileprovider", f)
+                  val send = Intent(Intent.ACTION_SEND)
+                      .setType("audio/wav")
+                      .putExtra(Intent.EXTRA_STREAM, uri)
+                      .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  ctx.startActivity(Intent.createChooser(send, "Share voice"))
+              } catch (e: Exception) {
+                  Toast.makeText(ctx, "Couldn't share that recording", Toast.LENGTH_SHORT).show()
+              }
+          }
+
+          @Composable
+          fun VoiceTab() {
+              val ctx = LocalContext.current
+              val scope = rememberCoroutineScope()
+              var recording by remember { mutableStateOf(false) }
+              var seconds by remember { mutableStateOf(0) }
+              var clip by remember { mutableStateOf<ShortArray?>(null) }
+              var processed by remember { mutableStateOf<ShortArray?>(null) }
+              var current by remember { mutableStateOf("Original") }
+              var working by remember { mutableStateOf(false) }
+              var note by remember { mutableStateOf("") }
+              val stopFlag = remember { AtomicBoolean(false) }
+              val player = remember { VoicePlayer() }
+
+              DisposableEffect(Unit) {
+                  onDispose {
+                      stopFlag.set(true)
+                      player.stop()
+                  }
+              }
+              LaunchedEffect(recording) {
+                  while (recording) {
+                      delay(1000)
+                      seconds++
+                  }
+              }
+
+              fun startRecording() {
+                  note = ""
+                  player.stop()
+                  stopFlag.set(false)
+                  recording = true
+                  seconds = 0
+                  scope.launch(Dispatchers.IO) {
+                      val data = ShortArray(VoiceFx.RATE * 30)
+                      var n = 0
+                      var rec: AudioRecord? = null
+                      var failed = false
+                      try {
+                          val minBuf = AudioRecord.getMinBufferSize(
+                              VoiceFx.RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                          )
+                          rec = AudioRecord(
+                              MediaRecorder.AudioSource.MIC, VoiceFx.RATE,
+                              AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 2,
+                          )
+                          rec.startRecording()
+                          val buf = ShortArray(4096)
+                          while (!stopFlag.get() && n < data.size) {
+                              val r = rec.read(buf, 0, buf.size)
+                              if (r > 0) {
+                                  val take = minOf(r, data.size - n)
+                                  System.arraycopy(buf, 0, data, n, take)
+                                  n += take
+                              } else if (r < 0) {
+                                  break
+                              }
+                          }
+                      } catch (e: Exception) {
+                          failed = true
+                      } finally {
+                          try {
+                              rec?.stop()
+                          } catch (e: Exception) {
+                              // ignore
+                          }
+                          rec?.release()
+                      }
+                      withContext(Dispatchers.Main) {
+                          recording = false
+                          if (failed) {
+                              note = "Couldn't use the microphone."
+                          } else if (n < VoiceFx.RATE / 4) {
+                              note = "That was too short. Try again."
+                          } else {
+                              clip = data.copyOf(n)
+                              processed = null
+                              current = "Original"
+                              Sfx.play("success")
+                          }
+                      }
+                  }
+              }
+
+              val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+                  if (ok) startRecording() else note = "Microphone permission is needed to record."
+              }
+
+              fun choose(name: String) {
+                  val c = clip ?: return
+                  if (working) return
+                  current = name
+                  working = true
+                  scope.launch {
+                      val out = withContext(Dispatchers.Default) {
+                          if (name == "Original") c else VoiceFx.apply(name, c)
+                      }
+                      processed = out
+                      working = false
+                      player.play(out)
+                  }
+              }
+
+              Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                   Text(
-                      if (store.lastDrink == 0L) {
-                          "No drink logged yet."
-                      } else {
-                          "Last drink: ${store.minutesSinceDrink()} min ago. The bots remind you after 60."
-                      },
+                      "Record your voice (up to 30 seconds), then pick a voice. It plays right away.",
                       color = Color(0xFF9A9A9A),
                       fontSize = 13.sp,
                   )
-                  OutlinedTextField(
-                      value = store.apiKey,
-                      onValueChange = {
-                          store.apiKey = it.trim()
-                          store.saveBots()
-                      },
-                      singleLine = true,
-                      label = { Text("AI key (optional)") },
-                      visualTransformation = PasswordVisualTransformation(),
-                      modifier = Modifier.fillMaxWidth(),
-                  )
+                  SButton(onClick = {
+                      if (recording) {
+                          stopFlag.set(true)
+                      } else if (
+                          ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) ==
+                          PackageManager.PERMISSION_GRANTED
+                      ) {
+                          startRecording()
+                      } else {
+                          permission.launch(Manifest.permission.RECORD_AUDIO)
+                      }
+                  }) {
+                      Text(if (recording) "\u23F9 Stop (${seconds}s)" else "\uD83C\uDF99 Record")
+                  }
+                  if (note.isNotEmpty()) Text(note, color = Color(0xFFFF8A80), fontSize = 13.sp)
+
+                  if (clip != null) {
+                      Text("Pick a voice", color = Color(0xFF9A9A9A), fontSize = 13.sp)
+                      Row(
+                          Modifier.horizontalScroll(rememberScrollState()),
+                          horizontalArrangement = Arrangement.spacedBy(8.dp),
+                      ) {
+                          VoiceFx.effects.take(6).forEach { name -> Pill(name, current == name) { choose(name) } }
+                      }
+                      Row(
+                          Modifier.horizontalScroll(rememberScrollState()),
+                          horizontalArrangement = Arrangement.spacedBy(8.dp),
+                      ) {
+                          VoiceFx.effects.drop(6).forEach { name -> Pill(name, current == name) { choose(name) } }
+                      }
+                      if (working) Text("Changing your voice...", color = Color(0xFF9A9A9A), fontSize = 13.sp)
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          SOutlinedButton(onClick = { (processed ?: clip)?.let { player.play(it) } }) { Text("\u25B6 Play") }
+                          SOutlinedButton(onClick = { player.stop() }) { Text("Stop") }
+                          SOutlinedButton(onClick = { (processed ?: clip)?.let { shareVoice(ctx, it) } }) { Text("Share") }
+                      }
+                  }
+
                   Text(
-                      "Without a key the bots only know simple replies. With a key from console.anthropic.com they get a real AI brain. The key stays on this phone, your chats go to Anthropic, and usage may cost you money.",
+                      "These voices change pitch and tone only. They can't copy accents (like Jamaican) or sound like a specific person such as a YouTuber. That takes AI voice-cloning, which isn't in this app.",
                       color = Color(0xFF9A9A9A),
                       fontSize = 12.sp,
                   )
-                  if (note.isNotEmpty()) Text(note, color = Color(0xFFFF8A80), fontSize = 12.sp)
-
-                  Column(
-                      Modifier
-                          .weight(1f)
-                          .verticalScroll(scroll),
-                      verticalArrangement = Arrangement.spacedBy(8.dp),
-                  ) {
-                      store.chat.forEach { (role, text) ->
-                          Row(
-                              Modifier.fillMaxWidth(),
-                              horizontalArrangement = if (role == "user") Arrangement.End else Arrangement.Start,
-                          ) {
-                              Box(
-                                  Modifier
-                                      .widthIn(max = 280.dp)
-                                      .clip(RoundedCornerShape(16.dp))
-                                      .background(if (role == "user") Color(0xFF1E88E5) else Color(0x33FFFFFF))
-                                      .padding(10.dp)
-                              ) {
-                                  Text(text, color = Color.White)
-                              }
-                          }
-                      }
-                      if (thinking) Text("...", color = Color(0xFF9A9A9A))
-                  }
-
-                  Row(
-                      verticalAlignment = Alignment.CenterVertically,
-                      horizontalArrangement = Arrangement.spacedBy(8.dp),
-                  ) {
-                      OutlinedTextField(
-                          value = input,
-                          onValueChange = { input = it },
-                          singleLine = true,
-                          placeholder = { Text("Say something") },
-                          keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                          keyboardActions = KeyboardActions(onSend = { send(input) }),
-                          modifier = Modifier.weight(1f),
-                      )
-                      STextButton(onClick = {
-                          try {
-                              voice.launch(
-                                  Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-                                      .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                                      .putExtra(RecognizerIntent.EXTRA_PROMPT, "Talk to the bots")
-                              )
-                          } catch (e: Exception) {
-                              note = "Voice input is not available on this phone."
-                          }
-                      }) { Text("\uD83C\uDFA4") }
-                      SButton(onClick = { send(input) }) { Text("Send") }
-                  }
-                  STextButton(onClick = { store.clearChat() }) { Text("Clear chat") }
               }
           }
           EOF
@@ -3224,14 +3439,14 @@ jobs:
         run: |
           mkdir -p ~/.android
           echo "MIIKZgIBAzCCChAGCSqGSIb3DQEHAaCCCgEEggn9MIIJ+TCCBcAGCSqGSIb3DQEHAaCCBbEEggWtMIIFqTCCBaUGCyqGSIb3DQEMCgECoIIFQDCCBTwwZgYJKoZIhvcNAQUNMFkwOAYJKoZIhvcNAQUMMCsEFL6nbdACbwZ7TgGUYo4UipB/fsgoAgInEAIBIDAMBggqhkiG9w0CCQUAMB0GCWCGSAFlAwQBKgQQ/JRiKYKgkz82wVLv7OX7IgSCBND1ezh2mn6a9Bd49xB8IBAe4FyuD1Bdj8mfz6dCJYE5Lzkf+Xh12E9guli3htU4mUYiFPHbmGTpuhNVkat+HjROd6d3YDwJBhr5H2NH9ODJZQeDQsd35RRFbuWrQEISdI/nlEYtrlp9iW7Npj94qdx+TG7QMLpWnhFk9vWqFFdcG0zS2gaqlZow4Iejm/wlj0AHC8OO+AxMIw1jstyJDvyNvaWHSnxrUUF82g4f2OL8/qrBvwtZnj/9QsRcZIgDaWKSKQxP5kp91ps64LxI/sk8JL5SVRaEM96kUbEwrdeX3UwzQts5wqd9FQsE7VqMFT8nJxLYSctHyvflrlg87jZimu4Lrj5REjp6fKiFuqi701PYCwSW/htcHv25RmcJsQwgcQjq9OSw6mcU/cxgL4yS3kXI/QRTW8Bfj/B93fCMRLT5pdyOaUbFkwOLi6I0PU7Xj89lE719OLvnLQgzFmFGhcDy/B3IR36ReasSNj/zAxMDrLKteeDAvrYHqFaem57X124kSnglxpvj6PSRr2IkdoVDbqBw/mUcTLJRkCQHWk0Idawp3l37psaKWpSA0w7ZYrH5wjLVSwMs++GH4kzcVYhWSuyiVASGNf1pnNt5UiZ1IyWflPJeIaSp7ml+BlgBVKqasLAmVKcc/44lhhXEwsl0FIvQWa3sf8SvvaJhcaqb+2gJ40vs4WkHA6WAu9xj8rmA/2A2BQKgOJCtEgajMGLM/X1t2vvlwgB3BcmV9ZIpgK1ntJYdgwh2e+WxO2bnSzUnUClBxqpU9IOkS/7R2zTEgmkUIi12gxE8TBXUL3ZA0nZrssFXvZezDhhH4LttxAhp39SFqzE69frc54Zq5Gvbwf7OSucravPEWSbChIKQ232OwlSs5V0qaLKpWKRnur9n/xJmPPrIVPj8JP8F84u6bn+Mec/ydq03RdoLE+5Ksj2M7qzdp2FFMfYKzCEsSy97auJGcY0bKLBS2LRc9VIzhujekSfejlOaEq64kwfQH5v+qth6c/jR6GLhivFqB3ZOhtMgiT/7gtw/0XkWwH+Jsqq1kHcsk+/nX1lEJDEakJfppcc1ucceVSm44NpHbjOi5Daql571WfQVJKmGqtFygOsryjbTVyvJnOkxGaNFLdLqvAqoM4EW69eGCn4GNiZCYTH7xCO8Bc5YUtHGDN2hnCk8LRyoxFjQSq8gFZeRg3GY4VeiUqfAsc34z+INH5rcVYQ4eOcy8g6ZHUVS9sFZkpGgBH6MthvLgQ/DUTtfDPeMUP+1LI3z0ahVMT3kUl/IwqSxMD3t6dHn6nLS/2UDXUD8CSgHtYXCWa6BFvAVQygL528yfnFogk6x48vwdQsSpOB2Zx2UTQvLBzMRZSh13hSbGi1JG31EuqeAaPDrsk6JNfuC2AC2D0cNhJWsKM2zGyS0EyHblliA9DmQrSEY9dFIU5UN7Dal+eEpZS0jnQ6refOYldHKHE9365PezdL3RKTBePV4iYjxjtslA5GtFfPAw9/+MQ90+BZyxyscwHOcQol3qD+RLwBEfohnx65CRm7INV3ke7vC7YieSwWXpZl/yXZpcAOO1MniTgZ8c6AEN0OXUUhvcHUcPujXo69Otg2bEhxEx2BnFUCdlzNqE2RHjhLldOWxrVjLGjFSMC0GCSqGSIb3DQEJFDEgHh4AYQBuAGQAcgBvAGkAZABkAGUAYgB1AGcAawBlAHkwIQYJKoZIhvcNAQkVMRQEElRpbWUgMTc5NjcxMTMyNjM0MDCCBDEGCSqGSIb3DQEHBqCCBCIwggQeAgEAMIIEFwYJKoZIhvcNAQcBMGYGCSqGSIb3DQEFDTBZMDgGCSqGSIb3DQEFDDArBBTTeaH6aD6g/DLcNVv9GCeV8B3dMQICJxACASAwDAYIKoZIhvcNAgkFADAdBglghkgBZQMEASoEELYdY3GPdeKeiv7TGu0blAmAggOgPJixWaXpKjz/UOmkhjWOCDqcItINtYUfbP38hxf6YBWUnyKeq94ZyP52YcTkzvhm4W2KbpZwgVtuGPV9PSB9Rmhs05ma4C+rmqa8fcl0AdDN9P7xLhnae+XjoIsFYiTZNkxTbT+AzS1fF8C7xIHOSPXYo0sSidyOLuAvmyS7spNdH+aoxxpwMKcQ+p0sdOlrub8Gb5ZImaKMM0vLlONOqcB4BpjYICEjOx3dGkdIznzTwyPP4pbCC9+SOGYQAnNurTCwaa+ZGLtThmlXS/6HaWREPL/LjpHiZ0YmYY8ciTJ8KlURQ/Wbk9bc5Dm6KemgC9AwouizM1tNnAnwALpW9aXMCx1U3QRQN1ZeJTZjzyIlU/X4XJniozzeV3DYMUih0CAKQ1dAxeMvqiFXFf0KoIOsI4t7akyUvZdUEM403wfw5rLrD2jQmfsbTA+fDoQiIvQ5RO7kWAvU0wzi87xoJkDm3OH+Kk0u36f7T5woqczkeiUKUb5mWfeG6FtJnwPokoCs6vDQW7UynQu/8eQWEXbJ3AuYLvIKNHEKwIswwsQIhxuTh0BTw67tzbSpzbBTBR/hMatxaZTrgVJl75SZBCZ3sj7q+yBtvCghLbq8451Sp5XhXdqAnRd1jXnYJd9UhlasSgiVCFOzdhGCm9eh4tu2lzslDh1Dz5OeCmd97hFPBJ2NaHM6dRzGBHZqCe8218yYVjn3S7ge+Ok827Zo0A7r9X837daVop9lMz0TsaKyVDZq07ZYtfhbqHarumyMUuuPtOEc3p2Q+m0IIlMruDDpfqNnRpiE0h0RwDkm5xXCa9bJa9PMfHrnJAXHLnuBUqKff12Cg+HxKX8IofChKnSyfpyukq2Uva65wtdPbfX3xUFFl9URMqiQgoxgDEpDHsmAVNgjHhwLrw1/ksASL9jEgKQ8oJI2wr0Wt0FfJypbzRhzdRH0GU4cW/faFmIfJBAMThMvpgUtdSoQFDBnFAFHzAX/YU5iFOITZf9sc+K23eS5F8GW1pPV+qZVtla0omQ1nTK+NcAwvci0NkaO7ERN7lkOHI5O+7paZsjE5tRt096YCjE3y81zg52XPyagMUdyZYE2Lj32hJgpzzLv7rKULGfn4Nhm+wpOS9y6p1XtuxzFwRl/N+pMqqMSdWtQao0VBV8hdNt7mSRsVPRt4Zg2VCYpvBg+gw7YDUNfKVbas917F9aUGdz3AtNhUF7UQ6rY+c4EeYIUS5+E4DrKOzBNMDEwDQYJYIZIAWUDBAIBBQAEIEW6NpNTtDbbZhCllLhfg+lS5YL211XGMtqLDZRzB9dcBBQXMk4X7NWpNqgKZYU2njqthdOngwICJxA=" | base64 -d > ~/.android/debug.keystore
-      - name: Build debug APK
-        run: gradle assembleDebug --no-daemon
+      - name: Build release APK
+        run: gradle assembleRelease --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: MiniLauncher-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: MiniLauncher
+          path: app/build/outputs/apk/release/app-release.apk
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}
-          files: app/build/outputs/apk/debug/app-debug.apk
+          files: app/build/outputs/apk/release/app-release.apk
           
