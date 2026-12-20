@@ -779,7 +779,7 @@ jobs:
                   p.edit().putBoolean("icons", on).apply()
               }
 
-              fun setBuddy(kind: String) {
+              fun chooseBuddy(kind: String) {
                   buddy = kind
                   p.edit().putString("buddy", kind).apply()
               }
@@ -1329,9 +1329,9 @@ jobs:
                               }
                           }
                       }
-                  }
+          }
 
-                  Column(
+          Column(
                       Modifier
                           .align(Alignment.CenterEnd)
                           .fillMaxHeight(0.7f)
@@ -1780,7 +1780,7 @@ jobs:
                               "off" -> "Off"
                               else -> b
                           }
-                          Pill(label, store.buddy == b) { store.setBuddy(b) }
+                          Pill(label, store.buddy == b) { store.chooseBuddy(b) }
                       }
                   }
                   Text("Drag it and let go to fling it. Tap it to make it hop.", color = LocalAppTheme.current.sub, fontSize = 12.sp)
